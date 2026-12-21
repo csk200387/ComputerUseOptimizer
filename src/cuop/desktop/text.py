@@ -11,6 +11,7 @@
 from functools import cache
 from typing import Any
 
+from cuop.desktop.profiles import format_landmarks
 from cuop.desktop.store import Namespace, Snapshot
 from cuop.optimizer import jev
 from cuop.optimizer.compress import render_diff, render_tree
@@ -61,19 +62,65 @@ def tokens(text: str) -> int:
     return len(_enc().encode(text, disallowed_special=()))
 
 
+def _clip_title(title: str | None, limit: int = 80) -> str:
+    if not title:
+        return ""
+    return title if len(title) <= limit else title[: limit - 1] + "…"
+
+
 def header(snap: Snapshot, extra: str = "") -> str:
-    win = f' "{snap.window_title}"' if snap.window_title else ""
+    title = _clip_title(snap.window_title)
+    win = f' "{title}"' if title else ""
     wid = f" w-{snap.window_id}" if snap.window_id else ""
     part = "" if snap.complete else " (partial: raise --timeout-ms or drill with --root)"
     return f"[@{snap.snapshot_id}] {snap.app}{win}{wid}{part}{extra}"
 
 
-def skeleton(node: UIElementNode, depth: int, width: int = 20) -> UIElementNode:
-    """depth 아래를 잘라 남은 자식 수를 달고(children_count), 자식이 width개를 넘으면 앞 width개만(`… +N`)."""
-    if depth <= 0 and node.children:
-        return node.model_copy(update={"children": [], "children_count": len(node.children)})
-    kids = [skeleton(c, depth - 1, width) for c in node.children[:width]]
-    rest = sum(sum(1 for _ in c.walk()) for c in node.children[width:])
+def _subtree_pin(node: UIElementNode, pin_map: dict[str, int], max_depth: int | None = None) -> int:
+    best = pin_map.get(node.id, 0)
+    if max_depth == 0:
+        return best
+    next_d = None if max_depth is None else max_depth - 1
+    for c in node.children:
+        best = max(best, _subtree_pin(c, pin_map, next_d))
+    return best
+
+
+def skeleton(
+    node: UIElementNode,
+    depth: int,
+    width: int = 20,
+    pin_map: dict[str, int] | None = None,
+    preserve_deep_pins: bool = True,
+) -> UIElementNode:
+    """depth 아래를 잘라 남은 자식 수를 달고(children_count), 자식이 width개를 넘으면 pin 우선 + 앞 width개(`… +N`).
+    preserve_deep_pins=True면 깊은 pin 경로를 따라가고, False면 도달 가능 깊이 안의 얕은 pin만 우선한다."""
+    if not node.children:
+        return node
+    if depth <= 0:
+        if not (preserve_deep_pins and pin_map and width > 0):
+            return node.model_copy(update={"children": [], "children_count": len(node.children)})
+        pin_kids = [(i, c) for i, c in enumerate(node.children) if _subtree_pin(c, pin_map)]
+        if not pin_kids:
+            return node.model_copy(update={"children": [], "children_count": len(node.children)})
+        ranked = sorted(pin_kids, key=lambda x: (-_subtree_pin(x[1], pin_map), x[0]))
+        keep_idx = {i for i, _ in ranked[:width]}
+        picked = [c for i, c in enumerate(node.children) if i in keep_idx]
+        dropped = [c for i, c in enumerate(node.children) if i not in keep_idx]
+        kids = [skeleton(c, 0, width, pin_map, preserve_deep_pins) for c in picked]
+        rest = sum(sum(1 for _ in c.walk()) for c in dropped)
+        return node.model_copy(update={"children": kids, "omitted": node.omitted + rest})
+    children = node.children
+    if pin_map and len(children) > width:
+        rank_depth = None if preserve_deep_pins else depth - 1
+        ranked = sorted(enumerate(children), key=lambda x: (-_subtree_pin(x[1], pin_map, rank_depth), x[0]))
+        keep_idx = {i for i, _ in ranked[:width]}
+        picked = [c for i, c in enumerate(children) if i in keep_idx]
+        dropped = [c for i, c in enumerate(children) if i not in keep_idx]
+    else:
+        picked, dropped = children[:width], children[width:]
+    kids = [skeleton(c, depth - 1, width, pin_map, preserve_deep_pins) for c in picked]
+    rest = sum(sum(1 for _ in c.walk()) for c in dropped)
     return node.model_copy(update={"children": kids, "omitted": node.omitted + rest})
 
 
@@ -93,8 +140,16 @@ def _mark_counts(node: UIElementNode) -> UIElementNode:
     return node.model_copy(update={"children": kids, "omitted": omitted})
 
 
-def render(ns: Namespace, snap: Snapshot, tree: UIElementNode, goal: str | None, want_diff: bool = False,
-           inherit: bool = False) -> str:  # fmt: skip
+def render(
+    ns: Namespace,
+    snap: Snapshot,
+    tree: UIElementNode,
+    goal: str | None,
+    want_diff: bool = False,
+    inherit: bool = False,
+    pin: dict[str, int] | set[str] | None = None,
+    landmarks: dict[str, str] | None = None,
+) -> str:
     original = prune(UISnapshot(id=f"@{snap.snapshot_id}", platform="macos", app=snap.app, window=snap.window_title,
                                 root=_mark_counts(tree)))  # fmt: skip
     key = f"{snap.pid}-{snap.window_id or 0}-{snap.surface}-{tree.id}"  # drill · surface마다 따로
@@ -103,27 +158,68 @@ def render(ns: Namespace, snap: Snapshot, tree: UIElementNode, goal: str | None,
         # 자동 관찰은 이 창의 지금 필터 그대로(시작 때 준 goal보다 우선) — 에이전트가 고른 goal 뷰와 Diff가 맞게.
         # 저장된 ""는 예산 초과 자동 필터 → None으로 두고 다시 판단한다
         goal = str(prev["goal"]) or None
-    text, data = _render_view(snap, original, goal, want_diff, prev)
+    text, data = _render_view(snap, original, goal, want_diff, prev, pin, landmarks)
     if ns.save_view(key, data, expected_revision=revision):
         return text
     # 다른 호출이 기준 뷰를 바꿨다. 이전 뷰의 내용에 의존하지 않는 전체 뷰를 다시 보낸다.
-    text, data = _render_view(snap, original, goal, False, None)
+    text, data = _render_view(snap, original, goal, False, None, pin, landmarks)
     while True:
         _, revision = ns.view(key)
         if ns.save_view(key, data, expected_revision=revision):
             return text
 
 
+def _visible_landmarks(landmarks: dict[str, str] | None, view: UISnapshot) -> dict[str, str]:
+    if not landmarks:
+        return {}
+    visible = {n.id for n in view.root.walk()}
+    return {label: eid for label, eid in landmarks.items() if eid in visible}
+
+
+def _full_text(
+    snap: Snapshot,
+    view: UISnapshot,
+    hint: str,
+    landmarks: dict[str, str] | None,
+    show_landmarks: bool = True,
+) -> str:
+    lines = [header(snap, hint)]
+    if show_landmarks and (vis := _visible_landmarks(landmarks, view)):
+        if lm_line := format_landmarks(vis, snap.snapshot_id, set(vis.values())):
+            lines.append(lm_line)
+    lines.extend(_render(view))
+    return "\n".join(lines)
+
+
+def _hard_cap(text: str, limit: int = BUDGET) -> str:
+    """극단적인 긴 이모지 · 제목 등으로 skeleton(0, 0)마저 예산을 넘을 때 토큰 상한을 강제한다."""
+    if tokens(text) <= limit:
+        return text
+    enc = _enc()
+    ids = enc.encode(text, disallowed_special=())
+    suffix = " …"
+    keep = max(1, limit - len(enc.encode(suffix, disallowed_special=())))
+    return str(enc.decode(ids[:keep])) + suffix
+
+
 def _render_view(
-    snap: Snapshot, view: UISnapshot, goal: str | None, want_diff: bool, prev: dict[str, Any] | None
+    snap: Snapshot,
+    view: UISnapshot,
+    goal: str | None,
+    want_diff: bool,
+    prev: dict[str, Any] | None,
+    pin: dict[str, int] | set[str] | None = None,
+    landmarks: dict[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     base = None
     if prev is not None and prev.get("view", {}).get("root", {}).get("id") == view.root.id:
         base = UISnapshot.model_validate(prev["view"], strict=False)  # 저장한 JSON(list → frozenset 등)
+    pin_map: dict[str, int] = {k: 4 for k in pin} if isinstance(pin, set) else dict(pin or {})
     seen: set[str] = set()
+    scores: dict[str, float] | None = None
     hint = ""
     original = view
-    auto = goal is None and tokens("\n".join(_render(view))) > BUDGET
+    auto = goal is None and tokens(_full_text(snap, view, "", landmarks)) > BUDGET
     if auto:  # 예산을 넘는 창(goal 없음): 깊이로 자르면 큰 Electron 창은 컨테이너만 남는다 → 이름 있는 조작 요소 먼저
         goal = ""
         drill = f"drill with --root @{snap.snapshot_id}:eN or pass --goal"
@@ -140,20 +236,65 @@ def _render_view(
         scores = (
             jev_scores(original, goal) if goal and not auto and tokens("\n".join(_render(original))) > BUDGET else None
         )
-        for cap in (30, 20, 12, 6) if auto else (30,):  # 자동 필터는 예산 안에 들 때까지 고르는 수를 줄인다
-            view = task_filter(original, goal, known, old_seen, budget=cap, scores=scores)
-            if tokens("\n".join(_render(view))) <= BUDGET:
+        for cap in (30,) if (want_diff and base is not None) else (30, 20, 12, 6):
+            view = task_filter(original, goal, known, old_seen, budget=cap, scores=scores, pin=pin_map)
+            if want_diff and base is not None:
+                break
+            if tokens(_full_text(snap, view, hint, landmarks)) <= BUDGET:
                 break
     text = render_diff(view, diff(base, view)) if want_diff and base is not None else ""
-    if text and not goal and tokens(text) > BUDGET:
-        text = ""  # 변경이 전체보다 크다 — 예산 안의 전체 뷰로 다시 보낸다
+    shown_lm: dict[str, str] = {}
+    if text:
+        cur_lm = _visible_landmarks(landmarks, view)
+        raw_prev_lm: Any = (prev or {}).get("landmarks")
+        prev_lm: dict[str, Any] = dict(raw_prev_lm) if isinstance(raw_prev_lm, dict) else {}  # pyright: ignore[reportUnknownArgumentType]
+        if cur_lm != prev_lm:
+            lm_line = (
+                format_landmarks(cur_lm, snap.snapshot_id, set(cur_lm.values())) if cur_lm else "landmarks: (none)"
+            )
+            head, *rest = text.splitlines()
+            text = "\n".join([head, lm_line, *rest])
+        shown_lm = cur_lm
+        if tokens(text) > BUDGET:
+            text = ""  # 변경이 예산을 넘는다 — 이전 기준을 버리고 예산 안의 새 전체 뷰로 다시 보낸다
+            if goal is not None:
+                for cap in (30, 20, 12, 6):
+                    view = task_filter(original, goal, set(), set(), budget=cap, scores=scores, pin=pin_map)
+                    if tokens(_full_text(snap, view, hint, landmarks)) <= BUDGET:
+                        break
     if not text:
-        text = "\n".join([header(snap, hint), *_render(view)])
-        if not goal and tokens(text) > BUDGET:  # 필터로도 넘으면(긴 이름 등) 원래 뷰를 깊이로 자른다
+        text = _full_text(snap, view, hint, landmarks)
+        shown_lm = _visible_landmarks(landmarks, view)
+        if tokens(text) > BUDGET:  # 필터로도 넘으면(긴 이름 등) 원래 뷰를 깊이로 자른다(pin 우선 유지)
             hint = f" (skeleton: over {BUDGET} tokens — drill with --root @{snap.snapshot_id}:eN or pass --goal)"
-            for depth, width in ((SKELETON_DEPTH, 20), (SKELETON_DEPTH, 8), (2, 8), (1, 8), (1, 3)):  # 예산 안까지
-                view = original.model_copy(update={"root": _mark_counts(skeleton(original.root, depth + 1, width))})
-                text = "\n".join([header(snap, hint), *_render(view)])
+            shapes = ((SKELETON_DEPTH, 20), (SKELETON_DEPTH, 8), (2, 8), (1, 8), (1, 3), (1, 1))
+            # 깊은 pin의 조상 체인이 예산을 넘으면(예: 긴 이름 조상) 얕은 pin만 보존하는 2차 단계를 먼저 시도한다
+            passes = [
+                *((d, w, True) for d, w in shapes),
+                *((d, w, False) for d, w in shapes if pin_map),
+                (0, 0, False),
+            ]
+            for depth, width, deep in passes:
+                view = original.model_copy(
+                    update={
+                        "root": _mark_counts(
+                            skeleton(original.root, depth + 1 if width else 0, width, pin_map, preserve_deep_pins=deep)
+                        )
+                    }
+                )
+                text = _full_text(snap, view, hint, landmarks)
                 if tokens(text) <= BUDGET:
+                    shown_lm = _visible_landmarks(landmarks, view)
                     break
-    return text, {"view": view.model_dump(mode="json"), "goal": goal, "seen": sorted(seen)}
+                text = _full_text(snap, view, hint, landmarks, show_landmarks=False)
+                if tokens(text) <= BUDGET:
+                    shown_lm = {}
+                    break
+            if tokens(text) > BUDGET:
+                hidden = max(0, sum(1 for _ in original.root.walk()) - 1)
+                view = original.model_copy(
+                    update={"root": original.root.model_copy(update={"children": [], "omitted": hidden})}
+                )
+                shown_lm = {}
+                text = _hard_cap(_full_text(snap, view, hint, None, show_landmarks=False))
+    return text, {"view": view.model_dump(mode="json"), "goal": goal, "seen": sorted(seen), "landmarks": shown_lm}

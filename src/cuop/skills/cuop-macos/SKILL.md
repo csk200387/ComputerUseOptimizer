@@ -27,8 +27,8 @@ description: >
   Secure fields never echo their value. Formatting commands in rich-text editors apply to the selection.
 - **Window ids** are `w-<CGWindowID>` and stay valid for the window's life (`list-windows`).
 - **Open/Save panels** (a sandboxed app's panel, e.g. Word's Insert Picture, is a modal window of that app): type the
-  location instead of browsing — `press cmd+shift+g`, type the full folder or file path, `press return`, then click
-  the panel's default button. One snapshot of the panel is enough.
+  location instead of browsing — headed `press cmd+shift+g`, `type --app A "/full/path"`, `press return`, then
+  `press return` again (it presses the panel's default button). One snapshot of the panel is enough.
 - **Microsoft Office** (ribbon buttons work headless; text goes in with `--headed type`):
   - Word builds the document text only after the app has been frontmost once: `focus-window --headed`, wait ~3 s,
     snapshot again; it then stays in the tree in the background. The body is one textbox; select with keys

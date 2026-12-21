@@ -122,6 +122,23 @@ def _images(v: Any) -> int:
     return 0
 
 
+def _unpacked(item: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """MCP 호출 하나 → (도구, 인자) 목록. desktop_run은 안의 단계까지 편다 — 묶음으로 금지 명령을 지나가지 못하게."""
+    tool, args = str(item.get("tool")), item.get("arguments") or {}
+    out = [(tool, args)]
+    steps = args.get("steps") if tool == "desktop_run" else None
+    if isinstance(steps, str):  # SDK는 JSON 문자열로 온 배열도 받는다
+        try:
+            steps = json.loads(steps)
+        except ValueError:
+            steps = None
+    for s in steps if isinstance(steps, list) else []:
+        if isinstance(s, dict):
+            name = "desktop_" + str(s.get("command")).removeprefix("desktop_").replace("-", "_")
+            out.append((name, {**s, **(s["args"] if isinstance(s.get("args"), dict) else {})}))
+    return out
+
+
 def summarize(events: list[dict[str, Any]], mode: str) -> dict[str, Any]:
     use = Counter()
     for e in events:
@@ -135,9 +152,9 @@ def summarize(events: list[dict[str, Any]], mode: str) -> dict[str, Any]:
     bad = [f"{k}×{n}" for k, n in kinds.items() if k in ("command_execution", "file_change", "web_search")]
     bad += sorted({f"server:{i.get('server')}" for i in mcp if i.get("server") != want})
     bad += [f"request:{e.get('method')}" for e in events if e.get("type") == "server_request"]  # 명령 · 파일 승인 요청
-    bad += sorted({f"tool:{i.get('tool')}" for i in mcp if i.get("tool") in ("desktop_launch", "desktop_close_app")
-                   or (i.get("tool") == "desktop_screenshot" and ((i.get("arguments") or {}).get("output_path")
-                       or (i.get("arguments") or {}).get("path")))})  # fmt: skip
+    bad += sorted({f"tool:{tool}" for i in mcp for tool, args in _unpacked(i)
+                   if tool in ("desktop_launch", "desktop_close_app")
+                   or (tool == "desktop_screenshot" and (args.get("output_path") or args.get("path")))})  # fmt: skip
     if mode == "cu":  # Codex CU는 앱 이름을 인자로 받는다 — 허용 앱 밖이면 위반
         apps = {Path(str((i.get("arguments") or {}).get("app") or "").rstrip("/")).name.lower().removesuffix(".app")
                 for i in mcp} - {""}  # fmt: skip

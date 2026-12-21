@@ -13,8 +13,11 @@ cuop reads a desktop app's accessibility tree and lets you act on its elements b
 envelope: `{"version":"2.6","ok":true,"command":"…","data":{…}}` or `{…,"ok":false,"error":{"code","message","disposition"}}`.
 The MCP server (`cuop mcp --format text`) exposes the same commands as `desktop_<command>` tools (sub-commands as
 `desktop_session_start`, `desktop_trace_show` …; arguments use the public names `ref_id`, `from`, `states` …).
-`--toolset core` serves the 24 everyday tools with short descriptions — tool definitions are re-read every turn, so a
-small catalog saves tokens. MCP calls take `headed: true` (physical input for that call) and `snapshot` takes `goal`.
+`--toolset core` serves 8 everyday tools (snapshot, find, click, type, set_value, select, press, screenshot) plus
+`desktop_run` — tool definitions are re-read every turn, so a small catalog saves tokens. `desktop_run` reaches every
+other command and runs a known sequence in one call:
+`steps=[{"command":"focus-window","args":{"app":"Notes"}},{"command":"wait","args":{"ms":500}},{"command":"snapshot","args":{"app":"Notes"}}]`.
+It stops at the first failure and answers one line per step plus one diff per window. MCP calls take `headed: true` (physical input for that call) and `snapshot` takes `goal`.
 
 ## Fewest calls (the MCP server sends this as its instructions)
 
@@ -22,6 +25,8 @@ Every model turn re-reads the whole conversation, so the number of calls drives 
 observation.
 
 - Start with one snapshot; pass `goal` = words shown on screen for what you need.
+- Put every sequence you already know in one `desktop_run` (CLI: `batch`), not one call per step: all the buttons of
+  2 + 5 =, type + press return, focus-window + wait + snapshot. Refs you have stay valid between its steps.
 - Most actions return the window's diff (`data.observation`). Trust it: do not snapshot, find or get the same screen
   again to confirm. If it is missing, `snapshot --diff` (changes only).
 - `find` only for a ref you have not seen (a menu command: `find --surface menubar --name …`). Do not `get` a property
@@ -32,7 +37,7 @@ observation.
   not search the tree for it; go straight to keys and at most one screenshot (see cuop-macos → Microsoft Office).
   Other apps: use the tree.
 - Word builds its body text only after it has been frontmost once (allow a few seconds); Open/Save panels take a typed
-  path (`press cmd+shift+g`, type the full path, `press return`) instead of folder browsing.
+  path (headed: `press cmd+shift+g`, `type --app`, `press return` twice) instead of folder browsing.
 
 ## The loop (token-cheap form)
 

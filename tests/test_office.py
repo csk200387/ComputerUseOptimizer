@@ -1,6 +1,7 @@
 """Office 시험(OFFICE_BRIEF.md)에서 고친 headed 입력 — OS 호출은 가짜로 바꾼다."""
 # pyright: reportPrivateUsage=false
 
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -72,13 +73,16 @@ def test_headed_type_leaves_editability_to_focus_check(monkeypatch: pytest.Monke
     monkeypatch.setattr(A, "prepare", prepare)
     for headed in (False, True):
         with pytest.raises(CuopError):
-            A.type_(SimpleNamespace(headed=headed), "@sab1:e1", "x")  # pyright: ignore[reportArgumentType]
+            A.type_(SimpleNamespace(headed=headed, deadline=None), "@sab1:e1", "x")  # pyright: ignore[reportArgumentType]
     assert seen == [True, False]
 
 
-def test_ignored_headless_insert_is_reported_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Word 본문: AXSelectedText 쓰기가 0을 돌려주고 무시된다 → 값이 그대로면 value_unchanged로 알린다."""
-    node = UIElementNode(id="e1", role=Role.TEXTBOX, raw_role="AXTextArea", value="본문")
+@pytest.mark.parametrize(("value", "raw"), [("본문", "본문"), (None, "\n")])
+def test_ignored_headless_insert_is_reported_unchanged(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, raw: str
+) -> None:
+    """Word 본문 · 빈 VS Code 편집기: AXSelectedText 쓰기가 0을 돌려주고 무시된다 → 그대로면 value_unchanged."""
+    node = UIElementNode(id="e1", role=Role.TEXTBOX, raw_role="AXTextArea", value=value)
     live = SimpleNamespace(el=TARGET, entry=SimpleNamespace(pid=42), node=node, window=None)
 
     def prepare(*args: Any, **kw: Any) -> Any:
@@ -93,8 +97,8 @@ def test_ignored_headless_insert_is_reported_unchanged(monkeypatch: pytest.Monke
     monkeypatch.setattr(A, "prepare", prepare)
     monkeypatch.setattr(A, "_read", read)
     monkeypatch.setattr(A, "_io", lambda: io)
-    monkeypatch.setattr(A, "ax", lambda: SimpleNamespace(attr=lambda el, name: "본문"))  # pyright: ignore[reportUnknownLambdaType]
-    out = A.type_(SimpleNamespace(headed=False), "@sab1:e1", "추가")  # pyright: ignore[reportArgumentType]
+    monkeypatch.setattr(A, "ax", lambda: SimpleNamespace(attr=lambda el, name: raw))  # pyright: ignore[reportUnknownLambdaType]
+    out = A.type_(SimpleNamespace(headed=False, deadline=None), "@sab1:e1", "추가")  # pyright: ignore[reportArgumentType]
     assert out["details"]["verification_reason"] == "value_unchanged"
     assert out["disposition"]["delivery"] == "delivered_unverified"
 
@@ -374,3 +378,56 @@ def test_untargeted_key_respects_allow_list(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(CuopError):
         X.key_combo("return", None)
     assert posted == []
+
+
+def test_whitespace_input_is_not_reported_as_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """빈 칸에 공백을 넣으면 정규화한 값은 앞뒤가 같다 — 원본 값으로 가린다(다시 넣으라고 안내하지 않게)."""
+    node = UIElementNode(id="e1", role=Role.TEXTBOX, raw_role="AXTextArea", value=None)
+    live = SimpleNamespace(el=TARGET, entry=SimpleNamespace(pid=42), node=node, window=None)
+    raw = [""]
+
+    def write(el: Any, name: str, v: str) -> int:
+        del el, name
+        raw[0] += v
+        return 0
+
+    def prepare(*args: Any, **kw: Any) -> Any:
+        del args, kw
+        return live
+
+    def read(el: object) -> UIElementNode:
+        del el
+        return node
+
+    io = SimpleNamespace(set_attr=write, open_surfaces=lambda pid, w: [], ABSENT=frozenset())  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(A, "prepare", prepare)
+    monkeypatch.setattr(A, "_read", read)
+    monkeypatch.setattr(A, "_io", lambda: io)
+    monkeypatch.setattr(A, "ax", lambda: SimpleNamespace(attr=lambda el, name: raw[0]))  # pyright: ignore[reportUnknownLambdaType]
+    out = A.type_(SimpleNamespace(headed=False, deadline=None), "@sab1:e1", "    ")  # pyright: ignore[reportArgumentType]
+    assert out["details"]["verification_reason"] == "insufficient_evidence"
+
+
+def test_paced_typing_stops_at_the_run_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """글자마다 AX 쓰기가 느려도 묶음의 마감에서 멈추고, 들어간 글자 수를 알린다."""
+    node = UIElementNode(id="e1", role=Role.TEXTBOX, raw_role="AXTextArea", value=None)
+    live = SimpleNamespace(el=TARGET, entry=SimpleNamespace(pid=42), node=node, window=None)
+
+    def prepare(*args: Any, **kw: Any) -> Any:
+        del args, kw
+        return live
+
+    def slow(*_: Any) -> int:
+        time.sleep(0.02)
+        return 0
+
+    monkeypatch.setattr(A, "prepare", prepare)
+    monkeypatch.setattr(A, "_io", lambda: SimpleNamespace(set_attr=slow, ABSENT=frozenset()))
+    monkeypatch.setattr(A, "ax", lambda: SimpleNamespace(attr=lambda el, name: ""))  # pyright: ignore[reportUnknownLambdaType]
+    ctx: Any = SimpleNamespace(headed=False, deadline=time.monotonic() + 0.1)
+    with pytest.raises(CuopError, match="time is up") as e:
+        A.type_(ctx, "@sab1:e1", "x" * 200, interval_ms=1)
+    assert 0 < e.value.details["typed_keystrokes"] < 20 and e.value.delivery == "delivered_unverified"
+    with pytest.raises(CuopError, match="time is up") as e:  # 이미 지났으면 첫 글자도 보내지 않는다
+        A.type_(ctx, "@sab1:e1", "x")
+    assert e.value.delivery == "not_delivered"

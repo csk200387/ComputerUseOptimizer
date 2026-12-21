@@ -291,7 +291,7 @@ def _server_steps(run_id: str, mode: str = "") -> list[dict[str, Any]]:
 
 
 def _cuop_server(run_id: str, home: Path, allow: str, jev: bool = False) -> dict[str, Any]:
-    """새 desktop CLI의 MCP 서버(`cuop mcp --format text --toolset core`) — 관찰 = 텍스트 + Diff, 도구 24개(D14).
+    """새 desktop CLI의 MCP 서버(`cuop mcp --format text --toolset core`) — 관찰 = 텍스트 + Diff, 도구 9개(D19).
     상태 폴더는 run마다 새로(refmap · 안정 번호가 run 사이에 섞이지 않게) · run이 끝나면 지운다, HUD는 끈다."""
     return {
         "command": "uv",

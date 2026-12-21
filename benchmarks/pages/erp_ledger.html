@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>한빛솔루션 ERP — 2026년 12월 거래처 발주 원장 정본</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0; }
+  header, footer { padding: 8px 16px; background: #eef; }
+  main { padding: 12px 16px; max-width: 1100px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin-bottom: 8px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #ddd; padding: 2px 6px; text-align: left; white-space: nowrap; }
+  th { background: #f4f4f8; } td.num, th.num { text-align: right; }
+  select, input { font: inherit; font-size: 13px; padding: 1px 2px; }
+  .reason-input { width: 14em; }
+</style>
+</head>
+<!-- 측정용 가상 페이지: 실제 회사 · 거래처 정보 없음. S5 — 발주 원장 18건 정본. 행마다 검수상태 · 정정사유를 고쳐
+     일괄 반영하면 POST /reconcile { rows: [{po, status, reason}, …] }을 보낸다 -->
+<body>
+<header><h1>한빛솔루션 ERP — 2026년 12월 거래처 발주 원장 정본</h1></header>
+<main>
+  <div class="bar">
+    <label>검수상태 필터
+      <select id="ledger-filter"><option>전체</option><option>검토필요</option><option>정상확정</option><option>정정완료</option></select>
+    </label>
+    <p id="ledger-summary"></p>
+  </div>
+  <table aria-label="발주 원장">
+    <thead>
+      <tr><th>발주번호</th><th>거래처</th><th>품목</th><th class="num">수량</th><th class="num">단가(원)</th><th class="num">공급가액(원)</th>
+          <th>검수상태</th><th>정정사유</th></tr>
+    </thead>
+    <tbody id="ledger-rows"></tbody>
+  </table>
+  <p><button type="button" id="submit-reconcile">변경 내역 일괄 반영</button></p>
+  <p id="reconcile-status" role="status"></p>
+</main>
+<footer><p>한빛솔루션 재무회계본부 · 측정용 가상 페이지</p></footer>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const won = (n) => n.toLocaleString("ko-KR");
+  // [거래처, 품목, 수량, 단가, 원장 상태] — 발주번호는 순서대로 PO-2612-01..18
+  const DATA = [
+    ["한울네트웍스", "서버 랙 마운트", 4, 450000, "정상확정"],
+    ["청명시스템즈", "네트워크 스위치", 6, 320000, "정상확정"],
+    ["다온클라우드", "SSD 스토리지 모듈", 10, 280000, "검토필요"],
+    ["세진데이터", "UPS 배터리 팩", 5, 210000, "검토필요"],
+    ["미래아이티", "광트랜시버 10G", 12, 95000, "정상확정"],
+    ["가온소프트", "보안 라이선스", 8, 180000, "정상확정"],
+    ["태성테크", "방화벽 어플라이언스", 2, 1250000, "검토필요"],
+    ["보람통신", "패치 패널 24포트", 10, 65000, "정상확정"],
+    ["신성전기", "PDU 전원분배기", 4, 310000, "검토필요"],
+    ["유진시스템", "KVM 콘솔 스위치", 3, 420000, "정상확정"],
+    ["동현솔루션", "백업 테이프 드라이브", 2, 780000, "정상확정"],
+    ["성우정보", "무선 AP 엔터프라이즈", 15, 240000, "검토필요"],
+    ["한빛케이블", "광케이블 50m", 20, 45000, "검토필요"],
+    ["에이스컴퓨팅", "워크스테이션 메모리", 16, 110000, "정상확정"],
+    ["코어네트", "PoE 인젝터", 10, 55000, "정상확정"],
+    ["정우디지털", "모니터링 디스플레이", 6, 390000, "검토필요"],
+    ["비전테크", "랙 쿨링 팬 유닛", 8, 85000, "검토필요"],
+    ["누리인프라", "라벨 프린터 소모품", 14, 35000, "정상확정"],
+  ];
+  const STATUSES = ["정상확정", "검토필요", "정정완료"];
+  const ROWS = DATA.map(([client, item, qty, price, status], i) => {
+    const po = "PO-2612-" + String(i + 1).padStart(2, "0"), tr = document.createElement("tr");
+    for (const [v, cls] of [[po], [client], [item], [won(qty), "num"], [won(price), "num"], [won(qty * price), "num"]])
+      tr.append(Object.assign(document.createElement("td"), { textContent: v, className: cls || "" }));
+    const select = Object.assign(document.createElement("select"), { className: "status-select" });
+    select.dataset.po = po; select.setAttribute("aria-label", po + " 검수상태");
+    select.append(...STATUSES.map((s) => new Option(s, s, s === status, s === status)));
+    const reason = Object.assign(document.createElement("input"), { className: "reason-input", placeholder: "정정 사유", autocomplete: "off" });
+    reason.dataset.po = po; reason.setAttribute("aria-label", po + " 정정사유");
+    for (const el of [select, reason]) { const td = document.createElement("td"); td.append(el); tr.append(td); }
+    select.addEventListener("change", updateSummary);
+    return { po, amount: qty * price, tr, select, reason };
+  });
+  $("ledger-rows").append(...ROWS.map((r) => r.tr));
+  const TOTAL = ROWS.reduce((sum, r) => sum + r.amount, 0);
+  function updateSummary() {
+    const shown = ROWS.filter((r) => !r.tr.hidden).length;
+    const fixed = ROWS.filter((r) => r.select.value === "정정완료").length;
+    $("ledger-summary").textContent =
+      "전체 " + ROWS.length + "건 · 공급가액 합계 " + won(TOTAL) + "원 · 표시 중 " + shown + "건 · 정정완료 " + fixed + "건";
+  }
+  function render() {
+    const f = $("ledger-filter").value;
+    for (const r of ROWS) r.tr.hidden = f !== "전체" && r.select.value !== f;
+    updateSummary();
+  }
+  $("ledger-filter").addEventListener("change", render);
+  $("submit-reconcile").onclick = async () => {
+    const rows = ROWS.map((r) => ({ po: r.po, status: r.select.value, reason: r.reason.value.trim() }));
+    try {
+      const res = await fetch("/reconcile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rows }) });
+      if (!res.ok) throw new Error(String(res.status));
+      const fixed = rows.filter((r) => r.status === "정정완료").length;
+      $("reconcile-status").textContent = "변경 내역 반영 완료: 총 " + rows.length + "건 (정정완료 " + fixed + "건)";
+    } catch (e) {
+      $("reconcile-status").textContent = "변경 내역 반영 실패";
+    }
+  };
+  render();
+</script>
+</body>
+</html>

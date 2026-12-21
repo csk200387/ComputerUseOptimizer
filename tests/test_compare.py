@@ -1,6 +1,7 @@
 """복합 작업 비교 하네스(benchmarks/compare_codex_cu.py) — 판정 · 이벤트 요약 · 명령 구성. GUI 없이."""
 
 import importlib
+import json
 import sys
 import tomllib
 from pathlib import Path
@@ -128,3 +129,18 @@ def test_cu_app_paths_are_allowed() -> None:
     ev = [{"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "computer-use", "tool": "click",
                                               "arguments": {"app": "/Applications/Microsoft Word.app/"}}}]  # fmt: skip
     assert C.summarize(ev, "cu")["violations"] == []
+
+
+def test_run_steps_count_as_violations() -> None:
+    """desktop_run으로 묶어도 금지 명령(앱 띄우기 · 종료 · 파일로 캡처)은 위반이다."""
+
+    def bad(steps: Any) -> list[str]:
+        item = {"type": "mcp_tool_call", "server": "cuop", "tool": "desktop_run", "arguments": {"steps": steps}}
+        return C.summarize([{"type": "item.completed", "item": item}], "cuop")["violations"]
+
+    assert bad([{"command": "click", "args": {"ref_id": "@s1:e1"}}, {"command": "screenshot", "args": {}}]) == []
+    steps = [{"command": "launch", "args": {"app": "Finder"}}, {"command": "desktop_close_app"},
+             {"command": "screenshot", "args": {"output_path": "/tmp/x.png"}}]  # fmt: skip
+    want = ["tool:desktop_close_app", "tool:desktop_launch", "tool:desktop_screenshot"]
+    assert bad(steps) == want and bad(json.dumps(steps)) == want
+    assert bad([{"command": "screenshot", "path": "/tmp/x.png"}]) == ["tool:desktop_screenshot"]

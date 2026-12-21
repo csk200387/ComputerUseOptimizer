@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>한빛솔루션 영업 실적 대시보드 — 2026년 4분기</title>
+<style>
+  body { font: 15px system-ui, sans-serif; margin: 0; }
+  header, footer { padding: 8px 16px; background: #eef; }
+  main { padding: 16px; max-width: 960px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-bottom: 12px; }
+  .filters label { display: flex; flex-direction: column; font-size: 13px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #ddd; padding: 5px 8px; text-align: left; }
+  th { background: #f4f4f8; } td.num, th.num { text-align: right; }
+  .pager { display: flex; gap: 12px; align-items: center; margin-top: 12px; }
+</style>
+</head>
+<!-- 측정용 가상 페이지: 실제 회사 · 거래처 · 개인 정보 없음. S2 — 필터(상태 · 분기) + 공급가액 정렬이 있어야
+     '2026 Q4 정산확정 상위 5건'을 찾을 수 있다. 다른 분기 · 상태에 더 큰 금액의 미끼 행을 섞어 둠 -->
+<body>
+<header><h1>한빛솔루션 영업 실적 대시보드 — 2026년 4분기</h1></header>
+<main>
+  <section class="filters" aria-label="조회 조건">
+    <label>상태
+      <select id="filter-status"><option>전체</option><option>정산확정</option><option>진행중</option><option>검토대기</option><option>취소</option></select>
+    </label>
+    <label>분기
+      <select id="filter-quarter"><option>전체</option><option>2026 Q3</option><option>2026 Q4</option></select>
+    </label>
+    <label>본부
+      <select id="filter-dept"><option>전체</option><option>엔터프라이즈본부</option><option>공공사업본부</option><option>금융사업본부</option><option>중견기업본부</option></select>
+    </label>
+    <label>거래처명 검색 <input id="search-client" placeholder="거래처명 일부" autocomplete="off"></label>
+    <button type="button" id="sort-amount" aria-label="공급가액 정렬: 정렬 안 됨 (누르면 내림차순)">공급가액 정렬 (정렬 안 됨)</button>
+  </section>
+
+  <table aria-label="영업 실적 목록">
+    <thead>
+      <tr><th>계약번호</th><th>거래처명</th><th>본부</th><th>분기</th><th>상태</th>
+          <th class="num">수량</th><th class="num">단가(원)</th><th class="num" id="th-amount" aria-sort="none">공급가액(원)</th></tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <nav class="pager" aria-label="페이지 이동">
+    <button type="button" id="prev-page">이전 페이지</button>
+    <span id="page-info" role="status"></span>
+    <button type="button" id="next-page">다음 페이지</button>
+  </nav>
+</main>
+<footer><p>한빛솔루션 영업관리팀 · 측정용 가상 페이지</p></footer>
+<script>
+  // [거래처명, 본부, 분기, 상태, 수량, 단가] — 계약번호는 순서대로 SL-2601..SL-2650
+  const DATA = [
+    ["대명정보통신", "중견기업본부", "2026 Q3", "정산확정", 8, 420000],
+    ["한울네트웍스", "엔터프라이즈본부", "2026 Q3", "정산확정", 20, 750000],
+    ["푸른공공데이터", "공공사업본부", "2026 Q4", "진행중", 6, 380000],
+    ["가온소프트", "엔터프라이즈본부", "2026 Q4", "정산확정", 5, 640000],
+    ["한결금융서비스", "금융사업본부", "2026 Q4", "검토대기", 12, 900000],
+    ["새움에너지", "공공사업본부", "2026 Q3", "진행중", 4, 560000],
+    ["태성테크", "중견기업본부", "2026 Q4", "취소", 10, 620000],
+    ["도담커머스", "중견기업본부", "2026 Q3", "정산확정", 7, 330000],
+    ["세진데이터", "공공사업본부", "2026 Q4", "정산확정", 7, 980000],
+    ["보람통신", "엔터프라이즈본부", "2026 Q4", "진행중", 9, 470000],
+    ["청명시스템즈", "금융사업본부", "2026 Q4", "진행중", 15, 900000],
+    ["라온헬스케어", "중견기업본부", "2026 Q3", "검토대기", 3, 710000],
+    ["신성전기", "공공사업본부", "2026 Q4", "정산확정", 6, 750000],
+    ["금강물류", "중견기업본부", "2026 Q3", "정산확정", 13, 610000],
+    ["유진시스템", "금융사업본부", "2026 Q4", "검토대기", 5, 290000],
+    ["백두정밀", "엔터프라이즈본부", "2026 Q4", "취소", 18, 800000],
+    ["동현솔루션", "엔터프라이즈본부", "2026 Q3", "진행중", 8, 510000],
+    ["한울네트웍스", "엔터프라이즈본부", "2026 Q4", "정산확정", 14, 850000],
+    ["해솔건설", "공공사업본부", "2026 Q3", "정산확정", 9, 440000],
+    ["성우정보", "금융사업본부", "2026 Q4", "진행중", 4, 1050000],
+    ["은하미디어", "중견기업본부", "2026 Q4", "검토대기", 7, 260000],
+    ["에이스컴퓨팅", "엔터프라이즈본부", "2026 Q3", "정산확정", 16, 780000],
+    ["아람교육", "공공사업본부", "2026 Q4", "진행중", 10, 350000],
+    ["청명시스템즈", "금융사업본부", "2026 Q4", "정산확정", 9, 1100000],
+    ["코어네트", "중견기업본부", "2026 Q4", "취소", 6, 410000],
+    ["서해물산", "중견기업본부", "2026 Q3", "검토대기", 11, 390000],
+    ["정우디지털", "금융사업본부", "2026 Q3", "진행중", 5, 820000],
+    ["보람통신", "엔터프라이즈본부", "2026 Q4", "정산확정", 8, 520000],
+    ["다온클라우드", "엔터프라이즈본부", "2026 Q4", "검토대기", 21, 600000],
+    ["비전테크", "공공사업본부", "2026 Q4", "진행중", 3, 670000],
+    ["누리인프라", "공공사업본부", "2026 Q3", "정산확정", 12, 300000],
+    ["다온클라우드", "엔터프라이즈본부", "2026 Q4", "정산확정", 16, 520000],
+    ["대명정보통신", "중견기업본부", "2026 Q4", "진행중", 14, 460000],
+    ["세진데이터", "공공사업본부", "2026 Q3", "정산확정", 10, 1020000],
+    ["라온헬스케어", "중견기업본부", "2026 Q4", "취소", 4, 380000],
+    ["한결금융서비스", "금융사업본부", "2026 Q3", "정산확정", 6, 950000],
+    ["도담커머스", "중견기업본부", "2026 Q4", "검토대기", 9, 310000],
+    ["가온소프트", "엔터프라이즈본부", "2026 Q3", "진행중", 7, 690000],
+    ["유진시스템", "금융사업본부", "2026 Q4", "정산확정", 3, 890000],
+    ["금강물류", "중견기업본부", "2026 Q4", "진행중", 30, 500000],
+    ["새움에너지", "공공사업본부", "2026 Q4", "검토대기", 8, 590000],
+    ["해솔건설", "공공사업본부", "2026 Q4", "취소", 12, 480000],
+    ["동현솔루션", "엔터프라이즈본부", "2026 Q3", "정산확정", 5, 400000],
+    ["은하미디어", "중견기업본부", "2026 Q3", "진행중", 6, 270000],
+    ["미래아이티", "중견기업본부", "2026 Q4", "정산확정", 12, 450000],
+    ["성우정보", "금융사업본부", "2026 Q3", "검토대기", 9, 1000000],
+    ["푸른공공데이터", "공공사업본부", "2026 Q3", "정산확정", 4, 610000],
+    ["코어네트", "중견기업본부", "2026 Q4", "정산확정", 10, 180000],
+    ["미래아이티", "중견기업본부", "2026 Q3", "정산확정", 18, 650000],
+    ["아람교육", "공공사업본부", "2026 Q4", "진행중", 2, 940000],
+  ];
+  const ROWS = DATA.map(([client, dept, quarter, status, qty, price], i) =>
+    ({ id: "SL-" + (2601 + i), client, dept, quarter, status, qty, price, amount: qty * price }));
+  const PER_PAGE = 15;
+  const $ = (id) => document.getElementById(id);
+  const won = (n) => n.toLocaleString("ko-KR");
+  let sort = "none", page = 1;  // sort: none → desc → asc → desc …
+
+  const visible = () => {
+    const st = $("filter-status").value, q = $("filter-quarter").value, d = $("filter-dept").value;
+    const term = $("search-client").value.trim();
+    const out = ROWS.filter((r) => (st === "전체" || r.status === st) && (q === "전체" || r.quarter === q)
+      && (d === "전체" || r.dept === d) && (!term || r.client.includes(term)));
+    if (sort !== "none") out.sort((a, b) => sort === "desc" ? b.amount - a.amount : a.amount - b.amount);
+    return out;
+  };
+  // 행 노드는 한 번만 만들고 숨김 · 재배치만 한다 — 같은 행이 관찰마다 같은 DOM 노드(같은 element_id)로 남게
+  const cell = (text, cls) => Object.assign(document.createElement("td"), { textContent: text, className: cls || "" });
+  for (const r of ROWS) {
+    r.tr = document.createElement("tr");
+    r.tr.append(cell(r.id), cell(r.client), cell(r.dept), cell(r.quarter), cell(r.status),
+                cell(won(r.qty), "num"), cell(won(r.price), "num"), cell(won(r.amount), "num"));
+  }
+  const empty = document.createElement("tr"), emptyTd = cell("조건에 맞는 계약이 없습니다.");
+  emptyTd.colSpan = 8; empty.append(emptyTd);
+  $("rows").append(empty, ...ROWS.map((r) => r.tr));
+  const render = () => {
+    const list = visible(), pages = Math.max(1, Math.ceil(list.length / PER_PAGE));
+    page = Math.min(page, pages);
+    for (const r of ROWS) r.tr.hidden = true;
+    for (const r of list.slice((page - 1) * PER_PAGE, page * PER_PAGE)) { r.tr.hidden = false; $("rows").append(r.tr); }
+    empty.hidden = list.length > 0;
+    $("page-info").textContent = page + " / " + pages + " 쪽 · 검색 결과 " + list.length + "건";
+    $("prev-page").disabled = page <= 1;
+    $("next-page").disabled = page >= pages;
+  };
+  const SORT_TEXT = {
+    desc: ["공급가액 내림차순 ▼", "공급가액 정렬: 내림차순 (누르면 오름차순)", "descending"],
+    asc: ["공급가액 오름차순 ▲", "공급가액 정렬: 오름차순 (누르면 내림차순)", "ascending"],
+  };
+  $("sort-amount").onclick = () => {
+    sort = sort === "desc" ? "asc" : "desc";
+    const [text, label, aria] = SORT_TEXT[sort];
+    $("sort-amount").textContent = text;
+    $("sort-amount").setAttribute("aria-label", label);
+    $("th-amount").setAttribute("aria-sort", aria);
+    page = 1; render();
+  };
+  for (const id of ["filter-status", "filter-quarter", "filter-dept"]) $(id).addEventListener("change", () => { page = 1; render(); });
+  $("search-client").addEventListener("input", () => { page = 1; render(); });
+  $("prev-page").onclick = () => { page--; render(); };
+  $("next-page").onclick = () => { page++; render(); };
+  render();
+</script>
+</body>
+</html>

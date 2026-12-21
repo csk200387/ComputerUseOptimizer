@@ -14,6 +14,7 @@ from typing import Any
 
 from cuop.desktop.commands import DIALOGS, Ctx, ax, resolve_ref
 from cuop.desktop.errors import CuopError, Delivery, disposition
+from cuop.desktop.profiles import PPT_OTHER_PANES, PPT_SLIDE_HINTS
 from cuop.desktop.store import RefEntry
 from cuop.schema import Role, State, UIElementNode
 
@@ -162,7 +163,8 @@ FRONT_UNCONFIRMED = "could not confirm the target window is frontmost"
 def modal_focus(pid: int, window: Any) -> Any:
     """같은 앱의 대화상자 창(AXDialog · AXSystemDialog)이 그 창 대신 포커스를 쥐고 있으면 그 대화상자."""
     m = ax()
-    fw = m.attr(m.app_element(pid), "AXFocusedWindow")
+    verify = getattr(m, "verified_focused_window", None)
+    fw = verify(pid) if callable(verify) else m.attr(m.app_element(pid), "AXFocusedWindow")
     return fw if fw is not None and fw != window and m.attr(fw, "AXSubrole") in DIALOGS else None
 
 
@@ -211,31 +213,72 @@ def _has_focus(live: Live) -> bool:
 POWERPOINT = "com.microsoft.Powerpoint"
 
 
-def _slide_editor(live: Live) -> tuple[Any, Any] | None:
+def _is_other_ppt_pane(m: Any, el: Any) -> bool:
+    """PowerPoint의 노트 창 · 개요 창(같은 AXScrollArea > AXLayoutArea 구조)을 슬라이드 편집기와 가른다."""
+    for attr_name in ("AXDescription", "AXTitle"):
+        val = m.attr(el, attr_name)
+        if isinstance(val, str) and any(k in val.lower() for k in PPT_OTHER_PANES):
+            return True
+    return False
+
+
+def _looks_like_slide_layout(m: Any, el: Any) -> bool:
+    """레이아웃에 이름/설명이 있을 때는 각 언어의 'slide' 단서가 있어야 한다.
+    독일어 Notizen · 프랑스어 Remarques 1 등 노트/개요 창을 배제하면서, 라벨 없는 테스트 목은 허용한다."""
+    labels = [
+        val.strip()
+        for attr_name in ("AXDescription", "AXTitle")
+        if isinstance(val := m.attr(el, attr_name), str) and val.strip()
+    ]
+    if not labels:
+        return True
+    low = " ".join(labels).lower()
+    return any(k in low for k in PPT_SLIDE_HINTS)
+
+
+def _slide_editor_for(pid: int, el: Any, raw: str) -> tuple[Any, Any] | None:
     """PowerPoint 슬라이드 편집 영역 = (스크롤 영역, 안의 레이아웃 영역). 트리에 도형이 없고 키는 스크롤 영역이 받는다:
     제목을 눌러 편집해도 축소판을 먼저 눌렀다면 키가 버려졌다 — AX 포커스는 레이아웃 영역이라고 하면서. 스크롤 영역에
-    AXFocused를 주면 편집 중인 개체 틀로 들어간다(Office 시험) → 키 대상은 언제나 스크롤 영역. PowerPoint일 때만."""
-    raw = live.node.raw_role
+    AXFocused를 주면 편집 중인 개체 틀로 들어간다(Office 시험) → 키 대상은 언제나 스크롤 영역. PowerPoint 슬라이드
+    편집기일 때만(노트 창 · 개요 창 · 자식이 있는 편집 레이아웃은 제외)."""
     if not raw.startswith(("AXLayoutArea", "AXScrollArea")):
         return None
     m = ax()
-    app = m.app_by_pid(live.entry.pid)
+    app = m.app_by_pid(pid)
     if app is None or app.bundle_id != POWERPOINT:
         return None
     if raw.startswith("AXLayoutArea"):
+        if _is_other_ppt_pane(m, el) or not _looks_like_slide_layout(m, el) or list(m.attr(el, "AXChildren") or []):
+            return None
         # AXChildren으로는 스크롤 영역 바로 아래인데 AXParent는 숨은 AXGroup을 거친다(D회차 실패: layoutitem ref로
         # 쳐서 키가 버려졌다) → 몇 단계 올라가 찾고, 그 스크롤 영역의 자식에 이 영역이 정말 있을 때만 쌍으로 본다
-        up = live.el
+        up = el
         for _ in range(3):
             up = m.attr(up, "AXParent")
             if up is None or m.attr(up, "AXRole") == "AXScrollArea":
                 break
-        if up is None or m.attr(up, "AXRole") != "AXScrollArea":
+        if up is None or m.attr(up, "AXRole") != "AXScrollArea" or _is_other_ppt_pane(m, up):
             return None
-        return (up, live.el) if live.el in list(m.attr(up, "AXChildren") or []) else None
-    kids: list[Any] = list(m.attr(live.el, "AXChildren") or [])
-    inner: Any = next((k for k in kids if m.attr(k, "AXRole") == "AXLayoutArea"), None)
-    return (live.el, inner) if inner is not None else None
+        return (up, el) if el in list(m.attr(up, "AXChildren") or []) else None
+    if _is_other_ppt_pane(m, el):
+        return None
+    kids: list[Any] = list(m.attr(el, "AXChildren") or [])
+    inner: Any = next(
+        (
+            k
+            for k in kids
+            if m.attr(k, "AXRole") == "AXLayoutArea"
+            and not _is_other_ppt_pane(m, k)
+            and _looks_like_slide_layout(m, k)
+            and not list(m.attr(k, "AXChildren") or [])
+        ),
+        None,
+    )
+    return (el, inner) if inner is not None else None
+
+
+def _slide_editor(live: Live) -> tuple[Any, Any] | None:
+    return _slide_editor_for(live.entry.pid, live.el, live.node.raw_role)
 
 
 def _focused_here(live: Live, focused: Any) -> bool:
@@ -253,26 +296,70 @@ def _aim(live: Live, act: Act, strict: bool = False) -> tuple[float, float]:
     return x, y
 
 
-def _aim_at(live: Live, act: Act, strict: bool = False) -> tuple[float, float, int | None]:
+def _aim_at(
+    live: Live, act: Act, strict: bool = False, deadline: float | None = None
+) -> tuple[float, float, int | None]:
+    """겨눈 점에 다른 요소가 있으면 — 목록 밖으로 밀려난 행이면 그럴 수 있다 — 한 번만 보이게 스크롤하고 다시 겨눈다."""
+    try:
+        return _aim_once(live, act, strict, deadline=deadline)
+    except CuopError as e:
+        if (e.details or {}).get("kind") != "target_mismatch" or _io().perform(live.el, "AXScrollToVisible") != 0:
+            raise
+        if deadline is not None and time.monotonic() >= deadline:
+            raise act.fail("ACTION_FAILED", "the run's time is up; nothing was clicked", kind="deadline",
+                           physical_delivery_started=False) from None  # fmt: skip
+        act.step("scroll_into_view", True, setup=True)
+        sleep_for = 0.3 if deadline is None else min(0.3, max(0.0, deadline - time.monotonic()))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+        return _aim_once(live, act, strict, deadline=deadline)
+
+
+def _aim_once(live: Live, act: Act, strict: bool, deadline: float | None = None) -> tuple[float, float, int | None]:
     """앞으로 가져온 뒤의 좌표: bounds를 다시 읽고(창이 움직였을 수 있다) 그 점의 요소가 대상이거나 대상의 자손인지
     AX hit test로 확인한다. 다른 창 · 다른 요소가 덮고 있으면 누르지 않는다(감사 #2). 셋째 값은 hit test 전에 본
     그 점의 맨 앞 창 — 포인터 헬퍼가 보내기 직전에 같은지 다시 본다(hit test 뒤 창이 바뀌면 보내지 않게, Codex)."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise act.fail("ACTION_FAILED", "the run's time is up; nothing was clicked", kind="deadline",
+                       physical_delivery_started=False)  # fmt: skip
     now = _read(live.el)
     if now is None:
         raise act.fail("STALE_REF", "the target disappeared while coming forward", kind="retained_object_stale",
                        physical_delivery_started=False)  # fmt: skip
     x, y = _center(now)
-    wid = _io().window_at(x, y)
-    m, (hit, pid) = ax(), _io().element_at(x, y)
+    m, io = ax(), _io()
+    cg = io.window_info_at(x, y)
+    hit, pid = io.element_at(x, y)
     for _ in range(20):  # 앞으로 가져온 직후엔 화면 합성이 늦어 이전 창이 맞을 수 있다 — 1초까지 다시 본다
-        if pid is None or pid == live.entry.pid:
+        cg_ok = (
+            cg is not None
+            and cg[1] == live.entry.pid
+            and (live.entry.window_id is None or cg[0] == live.entry.window_id)
+        )
+        if cg_ok and (pid is None or pid == live.entry.pid):
             break
-        time.sleep(0.05)
-        hit, pid = _io().element_at(x, y)
-    if pid is not None and pid != live.entry.pid:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise act.fail("ACTION_FAILED", "the run's time is up; nothing was clicked", kind="deadline",
+                           physical_delivery_started=False)  # fmt: skip
+        step_s = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
+        if step_s > 0:
+            time.sleep(step_s)
+        cg = io.window_info_at(x, y)
+        hit, pid = io.element_at(x, y)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise act.fail("ACTION_FAILED", "the run's time is up; nothing was clicked", kind="deadline",
+                       physical_delivery_started=False)  # fmt: skip
+    if cg is None:
+        raise act.fail("ACTION_FAILED", "no on-screen window covers the target point", kind="focus_verification",
+                       physical_delivery_started=False, point={"x": x, "y": y})  # fmt: skip
+    wid, cg_pid = cg
+    if (pid is not None and pid != live.entry.pid) or cg_pid != live.entry.pid:
         raise act.fail("ACTION_FAILED", "another app's window covers the target point", kind="occluded",
                        physical_delivery_started=False, point={"x": x, "y": y})  # fmt: skip
-    if hit is None and (strict or _io().owner_at(x, y) != live.entry.pid):  # hit test가 없으면 창 주인만이라도
+    if live.entry.window_id is not None and wid != live.entry.window_id:
+        raise act.fail("ACTION_FAILED", "another window covers the target point", kind="occluded",
+                       physical_delivery_started=False, point={"x": x, "y": y})  # fmt: skip
+    if hit is None and (strict or live.entry.window_id is None):
         raise act.fail("ACTION_FAILED", "cannot confirm what is under the target point", kind="hit_test_unavailable",
                        physical_delivery_started=False, point={"x": x, "y": y})  # fmt: skip
     el, depth = hit, 0
@@ -281,7 +368,7 @@ def _aim_at(live: Live, act: Act, strict: bool = False) -> tuple[float, float, i
     if hit is not None and el != live.el:  # 위로 따라가도 대상이 아니다(또는 너무 깊다)
         raise act.fail("ACTION_FAILED", "the point hits a different element than the target", kind="target_mismatch",
                        physical_delivery_started=False, point={"x": x, "y": y})  # fmt: skip
-    if _io().window_at(x, y) != wid:  # hit test 사이에 맨 앞 창이 바뀌었다
+    if io.window_info_at(x, y) != cg:  # hit test 사이에 맨 앞 창이 바뀌었다
         raise act.fail("ACTION_FAILED", "the window under the target point changed; nothing was clicked",
                        kind="focus_verification", physical_delivery_started=False)  # fmt: skip
     return x, y, wid
@@ -322,8 +409,10 @@ def click(ctx: Ctx, ref: str, timeout_ms: int = 5000) -> dict[str, Any]:
     io = _io()
     if ctx.headed and not _menu_item(live):
         _headed_focus(live, act)
-        x, y, wid = _aim_at(live, act)
-        io.mouse_click(x, y, expect=live.entry.pid, expect_window=wid)
+        deadline = getattr(ctx, "deadline", None)
+        x, y, wid = _aim_at(live, act, deadline=deadline)
+        dl_kw = {"deadline": deadline} if deadline is not None else {}
+        io.mouse_click(x, y, expect=live.entry.pid, expect_window=wid, **dl_kw)
         act.step("pointer_click", True, "physical_synthetic")
         return _finish(act, live)
     for action in ("AXPress", "AXOpen", "AXConfirm", "AXPick"):
@@ -346,8 +435,10 @@ def _physical_clicks(ctx: Ctx, ref: str, name: str, count: int, button: str, tim
         )
     live = prepare(ctx, ref, act, timeout_ms)
     _headed_focus(live, act)
-    x, y, wid = _aim_at(live, act)
-    _io().mouse_click(x, y, button=button, count=count, expect=live.entry.pid, expect_window=wid)
+    deadline = getattr(ctx, "deadline", None)
+    x, y, wid = _aim_at(live, act, deadline=deadline)
+    dl_kw = {"deadline": deadline} if deadline is not None else {}
+    _io().mouse_click(x, y, button=button, count=count, expect=live.entry.pid, expect_window=wid, **dl_kw)
     act.step("pointer_click", True, "physical_synthetic", count=count)
     return _finish(act, live)
 
@@ -371,13 +462,24 @@ def right_click(ctx: Ctx, ref: str, timeout_ms: int = 5000) -> dict[str, Any]:
     return _finish(act, live)
 
 
-def _wait(done: Any, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+def _wait(done: Any, timeout: float, deadline: float | None = None) -> bool:
+    end = time.monotonic() + timeout
+    if deadline is not None:
+        end = min(end, deadline)
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
         if done():
-            return True
-        time.sleep(0.05)
-    return bool(done())
+            return deadline is None or time.monotonic() < deadline
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(0.05, left))
+    return (
+        (deadline is None or time.monotonic() < deadline)
+        and bool(done())
+        and (deadline is None or time.monotonic() < deadline)
+    )
 
 
 # --- 글자 ---
@@ -409,12 +511,107 @@ def _redact(data: dict[str, Any], stdin: bool, secure: bool) -> dict[str, Any]:
     return data
 
 
-def type_(ctx: Ctx, ref: str, text: str | None = None, stdin: bool = False, interval_ms: int | None = None,
-          timeout_ms: int | None = None) -> dict[str, Any]:  # fmt: skip
+def _late(ctx: Ctx) -> bool:
+    return ctx.deadline is not None and time.monotonic() >= ctx.deadline
+
+
+def _why_stopped(ctx: Ctx) -> str:
+    return (
+        "the run's time is up; typing stopped part way" if _late(ctx) else "focus left the target while typing; stopped"
+    )
+
+
+def _sleep_within(ctx: Ctx, seconds: float) -> bool:
+    """마감 안에서 seconds초 대기. 마감이 지나면 False."""
+    end = time.monotonic() + seconds
+    if ctx.deadline is not None:
+        end = min(end, ctx.deadline)
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(0.05, left))
+    return not _late(ctx)
+
+
+def _type_focused(ctx: Ctx, app: str, body: str, interval_ms: int | None) -> dict[str, Any]:
+    """ref 없이 그 앱의 지금 포커스된 칸에 키로 넣는다(agent-desktop에 없는 확장) — 방금 누른 단축키가 연
+    칸('폴더로 이동' 경로 칸 등)은 ref를 받으려면 관찰을 한 번 더 해야 하므로."""
+    if not ctx.headed:
+        raise CuopError("POLICY_DENIED", "typing into the focused element needs headed; or give a ref",
+                        details={"kind": "headed_required"})  # fmt: skip
+    m, io, act = ax(), _io(), Act("type")
+    pid = m.find_app(app).pid
+    io.guard(pid)
+    ok = io.raise_window(None, pid)
+    act.step("focus_window", ok, "semantic_api", setup=True)
+    if not ok:
+        raise not_front(act, pid, None, physical_delivery_started=False)
+    root = m.app_element(pid)
+    target_win = m.attr(root, "AXFocusedWindow")
+    el = m.attr(root, "AXFocusedUIElement")
+    if el is None:
+        raise act.fail("ACTION_FAILED", "no element of this app has keyboard focus; nothing typed",
+                       kind="focus_verification", physical_delivery_started=False)  # fmt: skip
+    # PowerPoint 슬라이드 편집기: 제목 등을 좌표 클릭하면 AX 포커스가 AXLayoutArea에 남아 키가 버려진다.
+    # 노트 · 개요 창과 텍스트 칸은 건드리지 않고, 실제 슬라이드 편집기 AXLayoutArea일 때만 부모 AXScrollArea로 옮긴다.
+    raw = str(m.attr(el, "AXRole") or "")
+    if raw == "AXLayoutArea" and (pair := _slide_editor_for(pid, el, raw)) is not None:
+        io.set_attr(pair[0], "AXFocused", True)
+        if not _wait(
+            lambda: (
+                m.attr(root, "AXFocusedUIElement") == pair[0]
+                and (target_win is None or m.attr(root, "AXFocusedWindow") == target_win)
+            ),
+            1.0,
+            ctx.deadline,
+        ):
+            if _late(ctx):
+                raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline",
+                               typed_keystrokes=0, keystrokes=len(body))  # fmt: skip
+            raise act.fail("ACTION_FAILED", "slide editor did not take keyboard focus; nothing typed",
+                           kind="focus_verification", physical_delivery_started=False)  # fmt: skip
+        if not _sleep_within(ctx, 0.6):
+            raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline",
+                           typed_keystrokes=0, keystrokes=len(body))  # fmt: skip
+        if (target_win is not None and m.attr(root, "AXFocusedWindow") != target_win) or m.attr(
+            root, "AXFocusedUIElement"
+        ) != pair[0]:
+            raise act.fail("ACTION_FAILED", "focus changed before typing; nothing typed",
+                           kind="focus_verification", physical_delivery_started=False)  # fmt: skip
+        el = pair[0]
+    n, total = io.type_unicode(
+        body,
+        pid,
+        interval_ms or 0,
+        lambda: (
+            not _late(ctx)
+            and m.is_frontmost(pid)
+            and (target_win is None or m.attr(root, "AXFocusedWindow") == target_win)
+            and m.attr(root, "AXFocusedUIElement") == el
+        ),
+    )
+    act.step("keyboard_text", n > 0, "physical_synthetic")
+    if n < total:
+        raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline" if _late(ctx) else "focus_lost",
+                       typed_keystrokes=n, keystrokes=total)  # fmt: skip
+    return act.data()
+
+
+def type_(ctx: Ctx, ref: str | None = None, text: str | None = None, stdin: bool = False,
+          interval_ms: int | None = None, timeout_ms: int | None = None,
+          app: str | None = None) -> dict[str, Any]:  # fmt: skip
     """글자를 지금 커서 자리에 넣는다(선택 영역은 대체). headless = AXSelectedText, headed = 키 입력."""
+    if app is not None and text is None and not stdin:  # CLI: `type --app Word "글자"` — 첫 위치 인자가 글자
+        ref, text = None, ref
+    if (ref is None) == (app is None):
+        raise CuopError("INVALID_ARGS", "give a ref, or app (headed) to type into its focused element")
     body = _text_arg(text, stdin, TEXT_LIMIT)
     if interval_ms is not None and not 1 <= interval_ms <= 2000:
         raise CuopError("INVALID_ARGS", "--interval-ms must be 1-2000")
+    if app is not None:
+        return _type_focused(ctx, app, body, interval_ms)
+    assert ref is not None
     act = Act("type", ref)
     # headed는 포커스 확인이 지킨다 → 편집 가능 role이 아니어도(Office 문서 영역: PowerPoint 슬라이드 · Excel 격자는
     # 트리에 글자 요소가 없고 포커스만 받는다) 키를 보낸다. headless는 의미 경로가 있는 입력 칸만(D15)
@@ -423,6 +620,12 @@ def type_(ctx: Ctx, ref: str, text: str | None = None, stdin: bool = False, inte
     io = _io()
     before = live.node.value or ""
     secure = State.SECURE in live.node.states
+    # 무시된 입력은 정규화 전 값으로 가린다 — 빈 편집기("\n")나 공백 입력은 정규화하면 앞뒤가 같은 '값 없음'이다
+    raw_before = ax().attr(live.el, "AXValue")
+
+    def unchanged() -> bool:
+        return bool(body) and not secure and isinstance(raw_before, str) and ax().attr(live.el, "AXValue") == raw_before
+
     if ctx.headed:
         _headed_focus(live, act)
         if live.entry.window_id is not None and live.window is None:
@@ -438,27 +641,45 @@ def type_(ctx: Ctx, ref: str, text: str | None = None, stdin: bool = False, inte
 
         if not focused():  # 이미 포커스면 건드리지 않는다 — 콤보박스에 다시 주면 포커스가 창으로 빠진다
             io.set_attr(pair[0] if pair else live.el, "AXFocused", True)
-            if pair is not None and _wait(focused, 1.0):
-                time.sleep(0.6)  # PowerPoint는 포커스를 받은 뒤 편집 중인 개체 틀로 키를 보내기까지 조금 걸린다
-            if not _wait(focused, 1.0):  # 의미 포커스를 무시하는 칸(Excel 이름 상자)은 한 번 눌러서
-                x, y, wid = _aim_at(live, act, strict=True)  # 대상(또는 자손)임이 AX로 확인된 점만
-                io.mouse_click(x, y, expect=live.entry.pid, expect_window=wid)
+            if pair is not None and _wait(focused, 1.0, ctx.deadline):
+                if not _sleep_within(ctx, 0.6):  # PowerPoint는 포커스를 받은 뒤 개체 틀로 키를 보내기까지 조금 걸린다
+                    raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline",
+                                   typed_keystrokes=0, keystrokes=len(body))  # fmt: skip
+            if not _wait(focused, 1.0, ctx.deadline):  # 의미 포커스를 무시하는 칸(Excel 이름 상자)은 한 번 눌러서
+                if _late(ctx):
+                    raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline",
+                                   typed_keystrokes=0, keystrokes=len(body))  # fmt: skip
+                x, y, wid = _aim_at(
+                    live, act, strict=True, deadline=ctx.deadline
+                )  # 대상(또는 자손)임이 AX로 확인된 점만
+                if _late(ctx):
+                    raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline",
+                                   typed_keystrokes=0, keystrokes=len(body))  # fmt: skip
+                dl_kw = {"deadline": ctx.deadline} if ctx.deadline is not None else {}
+                io.mouse_click(x, y, expect=live.entry.pid, expect_window=wid, **dl_kw)
                 act.step("pointer_focus", True, "physical_synthetic")  # 눌렀다 = 부작용 가능 → 재시도 unsafe
                 clicked = True
-        if not _wait(focused, 1.0):
+        if not _wait(focused, 1.0, ctx.deadline):
+            if _late(ctx):
+                raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline",
+                               typed_keystrokes=0, keystrokes=len(body))  # fmt: skip
             msg = f"{ref} did not take keyboard focus; nothing typed"
             raise act.fail("ACTION_FAILED", msg, kind="focus_verification", physical_delivery_started=clicked)
-        n, total = io.type_unicode(body, live.entry.pid, interval_ms or 0, lambda: _focused_here(live, focused))
+        n, total = io.type_unicode(
+            body, live.entry.pid, interval_ms or 0, lambda: not _late(ctx) and _focused_here(live, focused)
+        )
         act.step("keyboard_text", n > 0, "physical_synthetic")
         if n < total:
-            raise act.fail("ACTION_FAILED", "focus left the target while typing; stopped", kind="focus_lost",
+            raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline" if _late(ctx) else "focus_lost",
                            typed_keystrokes=n, keystrokes=total)  # fmt: skip
         if interval_ms:
             act.extra.update(keystrokes=n, interval_ms=interval_ms)
     else:
         chunks = [body] if not interval_ms else list(body)
-        raw_before = ax().attr(live.el, "AXValue")
         for i, chunk in enumerate(chunks):
+            if _late(ctx):
+                raise act.fail("ACTION_FAILED", _why_stopped(ctx), kind="deadline", typed_keystrokes=i,
+                               keystrokes=len(chunks))  # fmt: skip
             err = io.set_attr(live.el, "AXSelectedText", chunk)
             if err and i == 0 and err in io.ABSENT:
                 # 빈 칸에 한 번에: 값 쓰기 = 같은 결과. 그 밖은 의미 경로가 없다(다른 글자를 덮어쓰지 않게)
@@ -478,21 +699,8 @@ def type_(ctx: Ctx, ref: str, text: str | None = None, stdin: bool = False, inte
                 time.sleep(interval_ms / 1000)
         if interval_ms:
             act.extra.update(keystrokes=len(chunks), interval_ms=interval_ms)
+    _wait(lambda: not unchanged(), 0.5)  # 늦게 반영되는 앱
     after = _read(live.el)
-    if after is not None and not secure and body and live.node.value is not None and after.value == before:
-        latest, reads = (
-            [after],
-            [0],
-        )  # 늦게 반영되는 앱 — 잠깐 다시 읽고, 마지막으로 읽힌 값으로 판정한다(Codex 확인 P3)
-
-        def moved() -> bool:
-            n = _read(live.el)
-            if n is not None:
-                latest[0], reads[0] = n, reads[0] + 1
-            return n is not None and n.value != before
-
-        _wait(moved, 0.5)
-        after = latest[0] if reads[0] else None  # 다시 읽기가 모두 실패하면 '그대로'라고 하지 않는다
     expect = before + body if ctx.headed is False and before and live.node.value is not None else None
     if (
         after is not None
@@ -508,10 +716,8 @@ def type_(ctx: Ctx, ref: str, text: str | None = None, stdin: bool = False, inte
         act.extra["details"] = {"verification_scope": "element_value", "application_commit": "not_verified"}
     else:
         reason = "secure_field" if secure else "insufficient_evidence"
-        if not secure and body and live.node.value is not None and after is not None and after.value == before:
-            reason = (
-                "value_unchanged"  # 앱이 0을 돌려주고 무시한 쓰기(Word 본문의 AXSelectedText) → --headed 등 다른 방법
-            )
+        if unchanged():  # 앱이 0을 돌려주고 무시한 쓰기(Word 본문의 AXSelectedText) → --headed 등 다른 방법
+            reason = "value_unchanged"
         act.extra["details"] = {"verification_scope": "unavailable", "verification_reason": reason}
     return _redact(_finish(act, live), stdin, secure)
 
@@ -955,24 +1161,42 @@ def mouse_click(
         raise CuopError("INVALID_ARGS", "--button left|right|middle, --count 1-3")
     x, y = _xy(xy)
     act = Act("mouse-click")
-    owner, wid = _io().owner_at(x, y), _io().window_at(x, y)  # 활성화 전에 본 창 — 활성화 뒤에도 같은 창이어야 누른다
-    if owner is None and os.environ.get("CUOP_ALLOW_APPS"):  # 허용 목록 세션: 주인을 모르는 점은 누르지 않는다
+    io = _io()
+    owner = io.owner_at(x, y)
+    cg = io.window_info_at(x, y) if hasattr(io, "window_info_at") else None
+    wid = cg[0] if cg is not None else io.window_at(x, y)  # 활성화 전에 본 창 — 활성화 뒤에도 같은 창이어야 누른다
+    cg_pid = cg[1] if cg is not None else None
+    if (
+        owner is None and cg_pid is None and os.environ.get("CUOP_ALLOW_APPS")
+    ):  # 허용 목록 세션: 주인을 모르는 점은 누르지 않는다
         raise CuopError("POLICY_DENIED", "no allowed app window is under this point",
                         details={"kind": "occluded_by_other_app"})  # fmt: skip
-    if owner is not None:
+    for p in {p for p in (owner, cg_pid) if p is not None}:
         try:
-            ax().allowed(owner)  # 허용 목록 밖의 앱 창은 좌표로도 누르지 않는다
+            ax().allowed(p)  # 허용 목록 밖의 앱 창은 좌표로도 누르지 않는다
         except CuopError as e:  # 대개 대상 앱이 뒤에 있어 다른 앱 창이 그 점을 덮은 것(창 스크린샷은 가려도 찍힌다)
             msg = "another app's window covers this point; bring the target window forward (focus-window), then retry"
             raise CuopError("POLICY_DENIED", msg, details={"kind": "occluded_by_other_app"}) from e
-        if not ax().is_frontmost(owner):  # 뒤에 있는 앱은 첫 클릭을 활성화에만 쓴다(PowerPoint 개체 틀, Office 시험)
-            ok = _io().raise_window(None, owner)
+    if owner is not None and cg_pid is not None and cg_pid != owner:
+        raise act.fail("ACTION_FAILED", "another app's window covers this point; nothing was clicked",
+                       kind="focus_verification", physical_delivery_started=False)  # fmt: skip
+    target_pid = owner if owner is not None else cg_pid
+    if target_pid is not None:
+        if not ax().is_frontmost(
+            target_pid
+        ):  # 뒤에 있는 앱은 첫 클릭을 활성화에만 쓴다(PowerPoint 개체 틀, Office 시험)
+            ok = io.raise_window(None, target_pid)
             act.step("focus_app", ok, "semantic_api", setup=True)
-            if not ok or _io().owner_at(x, y) != owner:  # 앞으로 오는 사이 그 점의 주인이 바뀌면 누르지 않는다
+            after_cg = io.window_info_at(x, y) if hasattr(io, "window_info_at") else None
+            if (
+                not ok or io.owner_at(x, y) != target_pid or (after_cg is not None and after_cg[1] != target_pid)
+            ):  # 앞으로 오는 사이 그 점의 주인이 바뀌면 누르지 않는다
                 raise act.fail("ACTION_FAILED", "the app under the point did not come forward; nothing was clicked",
                                kind="focus_verification", physical_delivery_started=False)  # fmt: skip
     mods = modifiers.split("+") if modifiers else None
-    _io().mouse_click(x, y, button, count, mods, expect=owner, expect_window=wid)
+    deadline = getattr(ctx, "deadline", None)
+    dl_kw = {"deadline": deadline} if deadline is not None else {}
+    io.mouse_click(x, y, button, count, mods, expect=target_pid, expect_window=wid, **dl_kw)
     act.step("pointer_click", True, "physical_synthetic", count=count)
     act.extra["target"] = {"kind": "pointer", "point": {"x": x, "y": y}}
     return act.data()

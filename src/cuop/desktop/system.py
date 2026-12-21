@@ -182,13 +182,51 @@ def _find_window(app: str | None, window_id: str | None, title: str | None = Non
     apps = [m.find_app(app)] if app else [a for a in m.running_apps() if a.policy == 0 and m._permitted(a.pid)]  # pyright: ignore[reportPrivateUsage]
     hits: list[Any] = []
     for a in apps:
-        wins = m.app_windows(a.pid)
+        use_checked = hasattr(m, "_app_windows_checked") and getattr(m, "app_windows", None) is getattr(
+            m, "_ORIG_APP_WINDOWS", object()
+        )
+        wins, ax_err = m._app_windows_checked(a.pid) if use_checked else (m.app_windows(a.pid), False)
+        if ax_err:
+            raise CuopError(
+                "INTERNAL",
+                f"could not read windows for {a.name!r} via AX",
+                details={"app": a.name, "pid": a.pid, "kind": "ax_read_error"},
+            )
         if title is not None:
             wins = [w for w in wins if w.title and title.casefold() in w.title.casefold()]
             hits += wins
         elif wins:
-            pick = m.pick_window(a.pid, a.name)
-            return pick if pick is not None else wins[0]  # 보이는 창이 없으면(최소화 등) 첫 창
+            if hasattr(m, "_pick_from_windows_checked") and getattr(m, "pick_window", None) is getattr(
+                m, "_ORIG_PICK_WINDOW", object()
+            ):
+                pick, pick_uncertain = m._pick_from_windows_checked(wins, a.pid, a.name)
+            else:
+                pick, pick_uncertain = m.pick_window(a.pid, a.name), False
+            if pick is not None:
+                return pick
+            if pick_uncertain:
+                raise CuopError(
+                    "INTERNAL",
+                    f"could not read windows for {a.name!r} via AX",
+                    details={"app": a.name, "pid": a.pid, "kind": "ax_read_error"},
+                )
+            # pick_window가 거부한 창 중 안 숨겨진 앱의 단일 최소화 창만 focus/조작 대상으로 허용
+            if (
+                len(wins) == 1
+                and wins[0].minimized
+                and getattr(wins[0], "extra", {}).get("minimized_known", True)
+                and not getattr(wins[0], "extra", {}).get("minimized_conflict", False)
+                and getattr(wins[0], "extra", {}).get("cg_verified", True)
+            ):
+                hidden = m.is_hidden(a.pid) if hasattr(m, "is_hidden") else False
+                if hidden is None:
+                    raise CuopError(
+                        "INTERNAL",
+                        f"could not verify hidden state for {a.name!r} via AX",
+                        details={"app": a.name, "pid": a.pid, "kind": "ax_read_error"},
+                    )
+                if hidden is False:
+                    return wins[0]
     if len(hits) == 1:
         return hits[0]
     if hits:  # 제목이 여러 창에 맞으면 고르지 않는다
@@ -213,19 +251,26 @@ def focus_window(
     ok = _io().raise_window(w.el, w.pid)
     act.step("focus_window", ok)
     fw = ax().attr(ax().app_element(w.pid), "AXFocusedWindow")
-    if not ok or (fw is not None and fw != w.el):  # raise_window는 AXMain만 본다 — 포커스 창이 정확히 그 창이어야
+    if not ok or fw is None or fw != w.el:  # raise_window는 AXMain만 본다 — 포커스 창이 정확히 그 창으로 확인돼야
         raise not_front(act, w.pid, w.el, "ACTION_FAILED", "the OS did not report the window as focused")
+    w_id: Any = getattr(w, "id", None)
+    after: Any = w
+    if w_id is not None and hasattr(ax(), "app_windows"):
+        refreshed = next((x for x in ax().app_windows(w.pid) if x.id == w_id), None)
+        if refreshed is None:
+            raise not_front(act, w.pid, w.el, "ACTION_FAILED", "the window disappeared after raising")
+        after = refreshed
     focused: dict[str, Any] = {
-        "id": w.ref_id or "",
-        "title": w.title or app_name,
+        "id": after.ref_id or "",
+        "title": after.title or app_name,
         "app_name": app_name,
-        "pid": w.pid,
+        "pid": after.pid,
         "is_focused": True,
         "accessible": True,
-        "minimized": w.minimized,
-        "visible": w.on_screen,
+        "minimized": after.minimized,
+        "visible": after.on_screen,
     }
-    if b := w.bounds:
+    if b := after.bounds:
         focused["bounds"] = {"x": b.x, "y": b.y, "width": b.w, "height": b.h}
     return {"focused": focused}
 
@@ -430,13 +475,16 @@ def screenshot(ctx: Ctx, path: str | None = None, app: str | None = None, window
             scale, origin = displays[screen]["scale"], (b["x"], b["y"])
         elif app or window_id:
             w = _window(app, window_id)
+            if not window_id and getattr(w, "minimized", False):
+                raise CuopError("WINDOW_NOT_FOUND", "cannot screenshot a minimized window without --window-id")
             if not w.id:  # CG 창 번호가 없으면 전체 화면이 찍힌다 — 다른 창이 드러나지 않게 거부
                 raise CuopError("WINDOW_NOT_FOUND", "the window has no capturable window id")
             s.capture(out, window_id=w.id)
             scale = _scale_at(displays, w.bounds)
-            origin = (w.bounds.x, w.bounds.y) if w.bounds else None
-            after = _window(None, w.ref_id).bounds  # 찍는 사이 창이 움직였으면 origin을 믿을 수 없다 → 주지 않는다
-            if after is None or origin != (after.x, after.y):
+            origin = (w.bounds.x, w.bounds.y) if (w.bounds and getattr(w, "on_screen", True)) else None
+            after_w = _window(None, w.ref_id)
+            after = after_w.bounds  # 찍는 사이 창이 움직였거나 다른 Space(비표시)면 클릭 좌표 origin을 주지 않는다
+            if getattr(after_w, "on_screen", True) is False or after is None or origin != (after.x, after.y):
                 origin = None
         else:
             b = displays[0]["bounds"]

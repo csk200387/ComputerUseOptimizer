@@ -24,14 +24,18 @@ def relabel(node: UIElementNode, ids: list[str]) -> UIElementNode:
     return node.model_copy(update={"id": ids[int(node.id[1:])], "children": [relabel(c, ids) for c in node.children]})
 
 
-def identity_key(n: UIElementNode) -> tuple[str, str | None, str | None]:
-    """capture proof에 쓰는 안정 필드: role + native id + 이름. 값 · bounds는 정체성이 아니다."""
-    stable_name = None if n.role in (Role.TEXTBOX, Role.COMBOBOX, Role.SLIDER) else n.name  # 값이 이름에 섞이는 role
+def identity_key(n: UIElementNode, *, inferred: bool = False) -> tuple[str, str | None, str | None]:
+    """capture proof에 쓰는 안정 필드: role + native id + 이름. 값 · bounds · 보강 이름은 정체성이 아니다."""
+    value_derived = (
+        inferred or n.role in (Role.TEXTBOX, Role.COMBOBOX, Role.SLIDER) or n.raw_role.split("/", 1)[0] == "AXTextField"
+    )
+    stable_name = None if value_derived else n.name
     return (n.raw_role, n.native_id, stable_name)
 
 
-def twins(tree: UIElementNode) -> set[tuple[str, str | None, str | None]]:
-    c = Counter(identity_key(n) for n in tree.walk())
+def twins(tree: UIElementNode, *, inferred_ids: set[str] | None = None) -> set[tuple[str, str | None, str | None]]:
+    inf = inferred_ids or set()
+    c = Counter(identity_key(n, inferred=n.id in inf) for n in tree.walk())
     return {k for k, v in c.items() if v > 1}
 
 

@@ -46,6 +46,8 @@ class RefEntry(_Model):
     role: str
     raw_role: str
     name: str | None = None
+    inferred_name: bool = False  # 보강 · 값 승격 이름 — 토큰 없는 재식별 정체성에는 쓰지 않는다
+    table_label: bool = False  # 사전 UI 테이블 정적 라벨 — live get(text) 폴백 허용(동적 AXValue 승격과 구분)
     native_id: str | None = None
     window_id: int | None = None  # CGWindowID, 앱 소유 surface(menubar 등)는 None
     surface: str = "window"
@@ -63,6 +65,7 @@ class Snapshot(_Model):
     window_id: int | None = None
     window_title: str | None = None
     surface: str = "window"
+    is_dialog: bool = False
     complete: bool = True
     refs: dict[str, RefEntry] = {}
     drills: dict[str, list[str]] = {}  # --root drill마다 그때 실은 ref — 같은 root를 다시 drill하면 사라진 것을 뺀다

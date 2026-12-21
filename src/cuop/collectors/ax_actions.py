@@ -2,6 +2,7 @@
 # pyright: reportAttributeAccessIssue=false
 """macOS 조작 원시 연산 — 의미 액션(AXPress · AXValue …)과 물리 입력(CGEvent). 정책 · 검증은 desktop/actions.py."""
 
+import ctypes
 import functools
 import os
 import subprocess
@@ -46,8 +47,10 @@ from Quartz import (
     kCGScrollEventUnitLine,
 )
 
-from cuop.collectors.ax import allowed, attr, cg_windows, decode, frontmost_pid, is_frontmost, pid_of
+from cuop.collectors.ax import allowed, attr, cg_windows, decode, frontmost_pid, is_frontmost, pid_of, steady
 from cuop.desktop.errors import CuopError
+
+_ORIG_ATTR = attr
 
 # ANSI 키코드 (kVK_*) — 단축키용. 글자 입력은 유니코드 문자열을 실어 보낸다(IME를 거치지 않음)
 KEYS: dict[str, int] = {
@@ -124,6 +127,8 @@ def raise_window(win: Any, pid: int) -> bool:
     2026-11-21) → LaunchServices(`open -b`)로 활성화를 한 번 더 요청한다. 창이 있는 상태라 새 창은 안 생긴다.
     """
     guard(pid)
+    if win is None and is_frontmost(pid) and panel(pid) is not None:
+        return True  # 열린 패널이 이미 키를 받는다 — 다시 앞으로 가져오면 키 포커스가 문서 창으로 갈 수 있다
     set_attr(AXUIElementCreateApplication(pid), "AXFrontmost", True)
     if win is not None:
         perform(win, "AXRaise")
@@ -179,9 +184,71 @@ def parse_combo(combo: str) -> tuple[int, int, frozenset[str]]:
     return KEYS[key], flags, frozenset(names | ({"escape"} if key == "esc" else set()))
 
 
+# 열기 · 저장 패널은 다른 프로세스(openAndSavePanelService)가 그린다 — 트리와 포커스는 앱 것으로 보이지만
+# 앱 pid로 보낸 키는 패널에 닿지 않는다(⌘⇧G 53회 중 0회) → 그 앱을 위해 뜬 서비스 프로세스로 보낸다(2026-12-18 실측:
+# GoToWindow가 열림). 전역 HID도 닿지만 보내는 사이 맨 앞 앱이 바뀌면 다른 앱에 들어간다(Codex 리뷰 P1)
+PANELS = frozenset({"save-panel", "open-panel", "GoToWindow"})
+
+
+def panel(pid: int) -> Any:
+    """그 앱의 포커스 창이 열기 · 저장 패널(또는 그 위의 '폴더로 이동')이면 그 창."""
+    fw = steady(AXUIElementCreateApplication(pid), "AXFocusedWindow")  # 패널을 놓치면 키가 앱으로 간다
+    return fw if fw is not None and steady(fw, "AXIdentifier") in PANELS else None
+
+
+def _panel_ok(win: Any) -> Any:
+    """열기 · 저장 패널의 켜진 기본 버튼. 파일 목록(요소 수백 개) 안은 보지 않는다."""
+    if attr(win, "AXIdentifier") == "GoToWindow":
+        return None
+    todo = [(win, 0)]
+    while todo:
+        el, depth = todo.pop(0)
+        if attr(el, "AXIdentifier") == "OKButton":
+            return el if attr(el, "AXEnabled") is True else None
+        if depth < 6 and attr(el, "AXRole") not in ("AXOutline", "AXTable", "AXBrowser", "AXList"):
+            todo += [(c, depth + 1) for c in attr(el, "AXChildren") or []]
+    return None
+
+
+def _panel_service(pid: int) -> int | None:
+    """그 앱이 띄운 패널 서비스의 pid — 앱마다 하나씩 뜨고, 책임 프로세스(비공개 libSystem 함수)가 그 앱이다.
+    후보는 실행 파일 경로로 확인한다 — 명령줄에 그 이름이 든 다른 프로세스가 키를 받지 않게."""
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    try:
+        responsible = lib.responsibility_get_pid_responsible_for_pid
+    except AttributeError:
+        return None
+
+    def genuine(p: int) -> bool:
+        buf = ctypes.create_string_buffer(4096)
+        lib.proc_pidpath(p, buf, 4096)
+        path = buf.value.decode(errors="replace")
+        return path.startswith("/System/Library/") and path.endswith("/com.apple.appkit.xpc.openAndSavePanelService")
+
+    out = subprocess.run(["pgrep", "-f", "openAndSavePanelService"], capture_output=True, text=True).stdout
+    return max((p for p in map(int, out.split()) if responsible(p) == pid and genuine(p)), default=None)
+
+
+def _key_target(pid: int, win: Any) -> int:
+    """키 이벤트를 받을 프로세스: 보통은 그 앱, 패널(win = panel(pid))이 포커스면 그 패널을 그리는 서비스."""
+    if win is None:
+        return pid
+    service = _panel_service(pid)
+    if service is None:  # 앱으로 보내면 패널에 닿지 않는데 성공으로 보인다
+        raise CuopError("ACTION_FAILED", "an Open/Save panel has focus but its process was not found; nothing sent",
+                        details={"kind": "panel_service_not_found"}, delivery="not_delivered")  # fmt: skip
+    return service
+
+
+def _moved_on(pid: int, before: Any) -> bool:
+    """포커스 창이 다른 창으로 넘어갔다. 읽지 못한 것(None)은 넘어간 증거가 아니다."""
+    fw = attr(AXUIElementCreateApplication(pid), "AXFocusedWindow")
+    return fw is not None and fw != before
+
+
 def key_combo(combo: str, pid: int | None) -> None:
     """키 한 번(누름 + 뗌). pid를 주면 그 앱에만(포커스를 바꾸지 않음), 없으면 맨 앞 앱."""
-    code, flags, _ = parse_combo(combo)
+    code, flags, names = parse_combo(combo)
     target = pid if pid is not None else frontmost_pid()
     if target is None:
         raise CuopError("APP_NOT_FOUND", "no frontmost application to receive the key")
@@ -190,9 +257,26 @@ def key_combo(combo: str, pid: int | None) -> None:
     evs = [CGEventCreateKeyboardEvent(None, code, d) for d in (True, False)]
     for ev in evs:
         CGEventSetFlags(ev, flags)
+    before = panel(target)
+    receiver = _key_target(target, before)
+    if before is not None and code == KEYS["return"] and not flags and (ok := _panel_ok(before)) is not None:
+        # 패널의 Return = 기본 버튼. 키는 '폴더로 이동' 직후 자주 버려졌다(Word '사진 선택' 실측) → 버튼을 직접 누른다
+        err = perform(ok, "AXPress")
+        if err not in ABSENT:
+            if not _until(lambda: _moved_on(target, before), 2.0) and err:  # 닫혔으면 에러여도 눌린 것
+                raise CuopError("APP_UNRESPONSIVE", f"the panel's default button returned AXError {err} and the panel "
+                                "is still open", delivery="delivery_uncertain")  # fmt: skip
+            return
     for ev in evs:
-        CGEventPostToPid(target, ev)
+        CGEventPostToPid(receiver, ev)
     time.sleep(SETTLE)
+    if names == {"cmd", "shift", "g"} and (before is not None or panel(target) is not None):
+        # '폴더로 이동'이 열린 것을 확인해야 성공 — 다음 단계의 경로가 파일 이름 칸에 들어가지 않게
+        if not _until(lambda: (p := panel(target)) is not None and attr(p, "AXIdentifier") == "GoToWindow", 1.5):
+            raise CuopError("ACTION_FAILED", "the panel did not open Go to Folder; type nothing yet",
+                            details={"kind": "goto_not_opened"}, delivery="delivered_unverified")  # fmt: skip
+    elif before is not None and (flags or code in (KEYS["return"], KEYS["escape"])):
+        _until(lambda: _moved_on(target, before), 1.5)  # 다음 키가 패널의 여닫힘보다 앞서지 않게
 
 
 def type_unicode(text: str, pid: int, interval_ms: int = 0, still_focused: Any = None) -> tuple[int, int]:
@@ -200,7 +284,7 @@ def type_unicode(text: str, pid: int, interval_ms: int = 0, still_focused: Any =
     still_focused: 조각 사이마다 부르는 확인 함수 — False면 거기서 멈춘다(포커스가 다른 칸 · 창으로 옮겨 간 경우)."""
     guard(pid)
     chunks: list[str] = list(text) if interval_ms else [text[i : i + 20] for i in range(0, len(text), 20)]
-    sent = 0
+    sent, receiver = 0, _key_target(pid, panel(pid))
     for chunk in chunks:
         if still_focused is not None and not still_focused():  # 첫 조각 전에도
             break
@@ -211,7 +295,7 @@ def type_unicode(text: str, pid: int, interval_ms: int = 0, still_focused: Any =
             CGEventKeyboardSetUnicodeString(down, len(chunk.encode("utf-16-le")) // 2, chunk)  # 글자는 누름에만
             evs = [down, up]
         for ev in evs:
-            CGEventPostToPid(pid, ev)
+            CGEventPostToPid(receiver, ev)
         sent += 1
         if interval_ms:
             time.sleep(interval_ms / 1000)
@@ -240,15 +324,21 @@ def owner_at(x: float, y: float) -> int | None:
     return None
 
 
-def window_at(x: float, y: float) -> int | None:
-    """그 점을 품은 맨 앞 창의 CG 번호(앞→뒤 창 목록)."""
+def window_info_at(x: float, y: float) -> tuple[int, int] | None:
+    """그 점을 품은 맨 앞 창의 (CG 번호, 소유 PID)(앞→뒤 창 목록)."""
     for w in cg_windows(on_screen=True):
         b = w.get("kCGWindowBounds") or {}
         if b.get("X", 0) <= x < b.get("X", 0) + b.get("Width", 0) and b.get("Y", 0) <= y < b.get("Y", 0) + b.get(
             "Height", 0
         ):
-            return int(w["kCGWindowNumber"])
+            return int(w["kCGWindowNumber"]), int(w["kCGWindowOwnerPID"])
     return None
+
+
+def window_at(x: float, y: float) -> int | None:
+    """그 점을 품은 맨 앞 창의 CG 번호(앞→뒤 창 목록)."""
+    info = window_info_at(x, y)
+    return info[0] if info is not None else None
 
 
 def check_point(x: float, y: float) -> int | None:
@@ -267,11 +357,24 @@ def mouse_click(
     modifiers: list[str] | None = None,
     expect: int | None = None,
     expect_window: int | None = None,
+    deadline: float | None = None,
 ) -> None:
     """expect · expect_window: 호출한 쪽이 확인한 그 점의 주인 앱 · 맨 앞 창. 보내기 직전에 다시 보고 다르면
     (다른 앱 창이 덮었거나 같은 앱의 다른 창이 올라옴) 보내지 않는다(Codex Office 리뷰)."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise CuopError("ACTION_FAILED", "the run's time is up; nothing was clicked",
+                        details={"kind": "deadline", "physical_delivery_started": False})  # fmt: skip
     owner = check_point(x, y)
-    if (expect is not None and owner != expect) or (expect_window is not None and window_at(x, y) != expect_window):
+    if expect is not None and owner != expect:
+        raise CuopError("ACTION_FAILED", "the window under the point changed; nothing was clicked",
+                        details={"kind": "focus_verification", "physical_delivery_started": False})  # fmt: skip
+    cg = window_info_at(x, y)
+    if cg is not None:
+        guard(cg[1])
+        if expect is not None and cg[1] != expect:
+            raise CuopError("ACTION_FAILED", "the window under the point changed; nothing was clicked",
+                            details={"kind": "focus_verification", "physical_delivery_started": False})  # fmt: skip
+    if expect_window is not None and (cg is None or cg[0] != expect_window):
         raise CuopError("ACTION_FAILED", "the window under the point changed; nothing was clicked",
                         details={"kind": "focus_verification", "physical_delivery_started": False})  # fmt: skip
     down_t, up_t, btn = BUTTONS[button]
@@ -284,6 +387,9 @@ def mouse_click(
             if flags:
                 CGEventSetFlags(ev, flags)
             events.append(ev)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise CuopError("ACTION_FAILED", "the run's time is up; nothing was clicked",
+                        details={"kind": "deadline", "physical_delivery_started": False})  # fmt: skip
     for ev in events:
         CGEventPost(kCGHIDEventTap, ev)
     time.sleep(SETTLE)
@@ -338,26 +444,81 @@ def drag(a: tuple[float, float], b: tuple[float, float], duration_ms: int, drop_
 
 
 # --- 열린 overlay ---
-def open_surfaces(pid: int, window: Any) -> list[str]:
-    """액션 뒤 열린 surface(menu · sheet · popover · alert) — 에이전트가 다음에 겨눌 곳."""
+def open_surfaces_checked(pid: int, window: Any) -> tuple[list[str], bool]:
+    """액션 뒤 열린 surface(menu · sheet · popover · alert)와 읽기 완전성 여부를 함께 돌려준다."""
+    from cuop.collectors import ax as _ax
+
+    complete = True
+
+    def _read(el: Any, name: str) -> Any:
+        nonlocal complete
+        if attr is not _ORIG_ATTR:
+            return attr(el, name)
+        val, err = _ax.attr_checked(el, name)
+        if err not in (0, -25205, -25212):
+            complete = False
+            return None
+        return val
+
+    def _owned_by_pid(el: Any, owners: dict[int, int]) -> bool:
+        nonlocal complete
+        if not _ax.is_ax_element(el):
+            complete = False
+            return False
+        o_err, owner = _ax._owner_pid_checked(el)  # pyright: ignore[reportPrivateUsage]
+        if o_err not in (0, -25205, -25212) and owner is None:
+            complete = False
+            return False
+        if owner != pid:
+            return False
+        wid = _ax.window_number(el)
+        if wid is not None:
+            if wid not in owners:
+                complete = False
+                return False
+            return owners[wid] == pid
+        return True
+
+    def _owned_seq(el: Any, attr_name: str, owners: dict[int, int]) -> list[Any]:
+        nonlocal complete
+        val = _read(el, attr_name)
+        if val is None:
+            return []
+        if not _ax.is_valid_children_seq(val):
+            complete = False
+            return []
+        return [c for c in val if _owned_by_pid(c, owners)]
+
     out: list[str] = []
     app = AXUIElementCreateApplication(pid)
-    if any(attr(c, "AXRole") == "AXMenu" for c in attr(app, "AXChildren") or ()):
-        out.append("menu")
-    bar = attr(app, "AXMenuBar")
-    for item in attr(bar, "AXChildren") or () if bar is not None else ():
-        if attr(item, "AXSelected") is True and "menu" not in out:
+    owners = _ax._cg_owners()  # pyright: ignore[reportPrivateUsage]
+    for c in _owned_seq(app, "AXChildren", owners):
+        if _read(c, "AXRole") == "AXMenu" and "menu" not in out:
             out.append("menu")
-    for c in attr(window, "AXChildren") or () if window is not None else ():
-        role = attr(c, "AXRole")
-        if role == "AXSheet" and "sheet" not in out:
-            out.append("sheet")
-        if role == "AXPopover" and "popover" not in out:
-            out.append("popover")
-    for w in attr(app, "AXWindows") or ():
-        if attr(w, "AXSubrole") in ("AXDialog", "AXSystemDialog") and "alert" not in out:
+    bar = _read(app, "AXMenuBar")
+    if bar is not None and _owned_by_pid(bar, owners):
+        for item in _owned_seq(bar, "AXChildren", owners):
+            if _read(item, "AXSelected") is True and "menu" not in out:
+                out.append("menu")
+    if window is not None and _owned_by_pid(window, owners):
+        for c in _owned_seq(window, "AXChildren", owners):
+            role = _read(c, "AXRole")
+            if role == "AXSheet" and "sheet" not in out:
+                out.append("sheet")
+            if role == "AXPopover" and "popover" not in out:
+                out.append("popover")
+    for w in _owned_seq(app, "AXWindows", owners):
+        if _read(w, "AXSubrole") in ("AXDialog", "AXSystemDialog") and "alert" not in out:
             out.append("alert")
-    return out
+    return out, complete
+
+
+def open_surfaces(pid: int, window: Any) -> list[str]:
+    """액션 뒤 열린 surface(menu · sheet · popover · alert) — 소유자가 확인된 요소만 검사한다."""
+    return open_surfaces_checked(pid, window)[0]
+
+
+_ORIG_OPEN_SURFACES = open_surfaces
 
 
 def scrollbars(el: Any) -> tuple[Any, Any]:

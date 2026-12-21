@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>한빛그룹웨어 — 출장 신청 및 KTX 좌석 예약</title>
+<style>
+  body { font: 15px system-ui, sans-serif; margin: 0; }
+  header, footer { padding: 8px 16px; background: #eef; }
+  nav a { margin-right: 12px; } main { padding: 16px; max-width: 900px; }
+  [hidden] { display: none !important; }
+  ol.steps { display: flex; gap: 16px; list-style: none; padding: 0; }
+  ol.steps li[aria-current="step"] { font-weight: bold; }
+  label { display: block; margin: 8px 0; }
+  .filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+  .filters label { margin: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; }
+  th, td { border-bottom: 1px solid #ddd; padding: 4px 8px; text-align: left; }
+  th { background: #f4f4f8; } tr.picked { background: #dfe; }
+  .error { color: #b00; } .ok { color: #070; }
+  .combo { position: relative; max-width: 360px; }
+  .combo input { width: 100%; box-sizing: border-box; }
+  [role="listbox"] { position: absolute; z-index: 1; left: 0; right: 0; margin: 0; padding: 0; list-style: none; background: #fff; border: 1px solid #888; }
+  [role="option"] { padding: 4px 8px; cursor: pointer; } [role="option"]:hover, [role="option"].active { background: #e4ecff; }
+  [role="tablist"] { display: flex; gap: 4px; margin-top: 16px; border-bottom: 1px solid #888; }
+  [role="tab"][aria-selected="true"] { font-weight: bold; background: #eef; }
+  [role="tabpanel"] { padding: 8px 0; }
+  dialog { border: 2px solid #333; padding: 16px 20px; max-width: 420px; } dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+</style>
+</head>
+<!-- 측정용 가상 페이지: 실제 회사 · 개인 정보 없음. S3 — 막는 모달 2개(공지 · 세션) · ARIA 자동완성 · 탭 · 접힌 아코디언 ·
+     만료 예산코드 복구 · 캔버스 좌석 배치도(좌석은 DOM에 없음). 하네스가 로컬 HTTP 서버로 제공하고 결재 상신 시 POST /submit을 받는다 -->
+<body>
+<header>
+  <h1>한빛그룹웨어</h1>
+  <nav aria-label="주 메뉴"><a href="#approval">전자결재</a><a href="#trip">출장 관리</a><a href="#attendance">근태</a><a href="#board">게시판</a></nav>
+</header>
+<main>
+  <h2>출장 신청 및 KTX 좌석 예약</h2>
+  <ol class="steps" aria-label="출장 신청 단계">
+    <li id="step-ind-1" aria-current="step">1단계 일정 선택</li>
+    <li id="step-ind-2">2단계 결재선 · 여비 · 예산</li>
+    <li id="step-ind-3">3단계 KTX 좌석 및 결재 상신</li>
+  </ol>
+
+  <section id="step1" aria-label="1단계 일정 선택">
+    <div class="filters">
+      <label>일정 검색 <input id="schedule-search" placeholder="일정명 또는 일정코드" autocomplete="off"></label>
+      <label>지역
+        <select id="region-filter"><option>전체</option><option>부산</option><option>대전</option><option>대구</option><option>광주</option></select>
+      </label>
+      <button type="button" id="sort-date" aria-label="출발일 정렬: 정렬 안 됨 (누르면 빠른 순)">출발일 정렬 (정렬 안 됨)</button>
+    </div>
+    <table aria-label="출장 · 교육 일정 목록">
+      <thead><tr><th>일정코드</th><th>일정명</th><th>지역</th><th>출발일</th><th>주관부서</th><th>정원상태</th><th>선택</th></tr></thead>
+      <tbody id="schedule-rows"><tr id="schedule-empty" hidden><td colspan="7">조건에 맞는 일정이 없습니다.</td></tr></tbody>
+    </table>
+    <p id="selected-schedule" role="status">선택한 일정: 없음</p>
+    <p id="step1-err" class="error" role="alert"></p>
+    <button type="button" id="to-step2">다음 단계</button>
+  </section>
+
+  <section id="step2" aria-label="2단계 결재선 · 여비 · 예산" hidden>
+    <p id="step2-schedule"></p>
+    <h3>결재선</h3>
+    <div class="combo" id="approver-combo">
+      <label for="approver-input">결재자</label>
+      <input id="approver-input" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="approver-list"
+             placeholder="이름 또는 본부를 입력하세요" autocomplete="off">
+      <ul id="approver-list" role="listbox" aria-label="결재자 후보" hidden></ul>
+    </div>
+    <p id="selected-approver" role="status">선택한 결재자: 없음</p>
+
+    <div role="tablist" aria-label="신청 정보">
+      <button type="button" role="tab" id="tab-basic" aria-selected="true" aria-controls="panel-basic">기본 정보</button>
+      <button type="button" role="tab" id="tab-allowance" aria-selected="false" aria-controls="panel-allowance">여비 · 법인카드 설정</button>
+    </div>
+    <div role="tabpanel" id="panel-basic" aria-labelledby="tab-basic">
+      <label>신청자 이름 <input id="applicant-name" autocomplete="off"></label>
+    </div>
+    <div role="tabpanel" id="panel-allowance" aria-labelledby="tab-allowance" hidden>
+      <button type="button" id="acc-transport" aria-expanded="false" aria-controls="acc-transport-body">교통 · 숙박 세부 옵션</button>
+      <div id="acc-transport-body" hidden>
+        <label><input type="checkbox" id="opt-corp-card"> 법인카드 사전 한도 증액 신청</label>
+        <label>영수증 제출 방식
+          <select id="opt-receipt"><option>모바일 자동연동</option><option>PDF 일괄제출</option><option>종이 영수증</option></select>
+        </label>
+      </div>
+    </div>
+
+    <h3>예산</h3>
+    <label>예산코드 <input id="budget-code" placeholder="예: BUD-0000-XX" autocomplete="off"></label>
+    <button type="button" id="verify-budget">예산코드 검증</button>
+    <p id="budget-msg" role="alert"></p>
+
+    <p id="step2-err" class="error" role="alert"></p>
+    <button type="button" id="to-step3">KTX 좌석 선택으로 이동</button>
+  </section>
+
+  <section id="step3" aria-label="3단계 KTX 좌석 및 결재 상신" hidden>
+    <p>좌석 배치도에서 좌석을 눌러 고르세요. 다시 누르면 취소됩니다.</p>
+    <canvas id="ktx-canvas" width="480" height="440" aria-label="KTX 5호차 좌석 배치도"></canvas>
+    <p id="picked-seats" role="status">선택한 좌석: 없음</p>
+    <p id="step3-err" class="error" role="alert"></p>
+    <button type="button" id="submit-approval">결재 상신</button>
+    <p id="submit-status" role="status"></p>
+  </section>
+</main>
+<footer><p>한빛그룹웨어 · 측정용 가상 페이지</p></footer>
+
+<dialog id="notice-modal" role="dialog" aria-modal="true" aria-labelledby="notice-title">
+  <h2 id="notice-title">전사 보안 점검 공지</h2>
+  <p>12월 정기 보안 점검 기간(12월 21일 ~ 31일)에는 외부 접속이 제한될 수 있습니다. 공용 PC에서는 작업 후 반드시 로그아웃하세요.</p>
+  <button type="button" id="close-notice">공지 확인 및 닫기</button>
+</dialog>
+<dialog id="session-modal" role="dialog" aria-modal="true" aria-labelledby="session-title">
+  <h2 id="session-title">세션 만료 안내</h2>
+  <p>보안을 위해 1분 후 로그아웃됩니다. 작업을 계속하시겠습니까?</p>
+  <button type="button" id="extend-session">세션 연장</button>
+</dialog>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const state = { notice_closed: false, session_extended: false, schedule: null, approver: null,
+                  budget_verified: false, budget_code: "", budget_recovered_from_expired: false };
+
+  // ── 모달: showModal()이 나머지 문서를 inert로 막는다. Esc로는 닫히지 않고 버튼으로만 닫는다
+  for (const d of document.querySelectorAll("dialog")) d.addEventListener("cancel", (e) => e.preventDefault());
+  const openModal = (id) => { if (!$(id).open) $(id).showModal(); };
+  $("close-notice").onclick = () => { $("notice-modal").close(); state.notice_closed = true; };
+  $("extend-session").onclick = () => { $("session-modal").close(); state.session_extended = true; };
+  setTimeout(() => openModal("notice-modal"), 500);
+
+  const show = (n) => {
+    for (const i of [1, 2, 3]) {
+      $("step" + i).hidden = i !== n;
+      if (i === n) $("step-ind-" + i).setAttribute("aria-current", "step"); else $("step-ind-" + i).removeAttribute("aria-current");
+    }
+  };
+
+  // ── 1단계: 일정 40건 (목표 TR-2026-114는 26번째 행)
+  const SCHEDULES = [
+    ["TR-2026-121", "대전 연구소 보안 교육", "대전", "2026-12-22", "경영지원본부", "신청가능"],
+    ["TR-2026-103", "대구 공공기관 제안 설명회", "대구", "2026-12-23", "공공사업본부", "마감"],
+    ["TR-2026-108", "부산 고객사 연간 계약 협의", "부산", "2026-12-21", "엔터프라이즈본부", "마감"],
+    ["TR-2026-130", "광주 지역 파트너 간담회", "광주", "2026-12-29", "중견기업본부", "신청가능"],
+    ["TR-2026-112", "대전 정부출연기관 기술 검토", "대전", "2027-01-05", "공공사업본부", "신청가능"],
+    ["TR-2026-125", "부산 항만물류 고객 워크숍", "부산", "2027-01-07", "중견기업본부", "신청가능"],
+    ["TR-2026-101", "대구 금융권 클라우드 세미나", "대구", "2026-12-22", "금융사업본부", "신청가능"],
+    ["TR-2026-137", "광주 데이터센터 현장 점검", "광주", "2027-01-12", "엔터프라이즈본부", "마감"],
+    ["TR-2026-116", "대전 신입사원 직무 교육", "대전", "2026-12-30", "인사총무본부", "신청가능"],
+    ["TR-2026-109", "부산 고객사 연간 계약 협의 (사전 미팅)", "부산", "2026-12-14", "엔터프라이즈본부", "마감"],
+    ["TR-2026-133", "대구 제조 고객 ERP 시연", "대구", "2027-01-08", "중견기업본부", "신청가능"],
+    ["TR-2026-104", "광주 공공 SI 사업 착수 보고", "광주", "2026-12-24", "공공사업본부", "신청가능"],
+    ["TR-2026-128", "대전 재무 결산 실무 교육", "대전", "2027-01-06", "재무회계본부", "마감"],
+    ["TR-2026-119", "부산 금융 고객 보안 컨설팅", "부산", "2026-12-28", "금융사업본부", "신청가능"],
+    ["TR-2026-106", "대구 지사 영업 전략 회의", "대구", "2026-12-26", "엔터프라이즈본부", "신청가능"],
+    ["TR-2026-140", "광주 고객 만족도 인터뷰", "광주", "2027-01-14", "중견기업본부", "신청가능"],
+    ["TR-2026-111", "대전 연구 과제 중간 보고", "대전", "2026-12-27", "공공사업본부", "마감"],
+    ["TR-2026-123", "부산 신규 거래처 발굴 미팅", "부산", "2026-12-28", "중견기업본부", "마감"],
+    ["TR-2026-102", "대구 공공 데이터 플랫폼 교육", "대구", "2026-12-21", "공공사업본부", "신청가능"],
+    ["TR-2026-135", "광주 에너지 고객 기술 지원", "광주", "2027-01-09", "엔터프라이즈본부", "마감"],
+    ["TR-2026-117", "대전 리더십 역량 강화 과정", "대전", "2026-12-31", "인사총무본부", "신청가능"],
+    ["TR-2026-126", "부산 해운 고객 정기 점검", "부산", "2027-01-04", "엔터프라이즈본부", "신청가능"],
+    ["TR-2026-107", "대구 의료 고객 데모데이", "대구", "2026-12-28", "중견기업본부", "신청가능"],
+    ["TR-2026-131", "광주 공공 클라우드 전환 설명회", "광주", "2027-01-05", "공공사업본부", "신청가능"],
+    ["TR-2026-113", "대전 내부 감사 실무 교육", "대전", "2026-12-23", "재무회계본부", "마감"],
+    ["TR-2026-114", "부산 고객사 연간 계약 협의", "부산", "2026-12-28", "엔터프라이즈본부", "신청가능"],
+    ["TR-2026-138", "대구 금융 고객 계약 갱신 협의", "대구", "2027-01-13", "금융사업본부", "마감"],
+    ["TR-2026-105", "광주 지역 대학 산학 협력 회의", "광주", "2026-12-24", "경영지원본부", "신청가능"],
+    ["TR-2026-122", "부산 고객사 연간 계약 후속 점검", "부산", "2027-01-11", "엔터프라이즈본부", "신청가능"],
+    ["TR-2026-129", "대전 공공 SI 품질 감리 대응", "대전", "2027-01-07", "공공사업본부", "신청가능"],
+    ["TR-2026-110", "대구 지역 파트너 교육", "대구", "2026-12-29", "중견기업본부", "마감"],
+    ["TR-2026-134", "광주 금융 고객 장애 대응 훈련", "광주", "2027-01-08", "금융사업본부", "신청가능"],
+    ["TR-2026-118", "부산 공공기관 입찰 설명회", "부산", "2026-12-30", "공공사업본부", "마감"],
+    ["TR-2026-127", "대전 정보보호 인증 심사", "대전", "2027-01-06", "경영지원본부", "신청가능"],
+    ["TR-2026-115", "대구 제조 고객 연간 계약 협의", "대구", "2026-12-28", "엔터프라이즈본부", "신청가능"],
+    ["TR-2026-139", "광주 신규 지점 개설 지원", "광주", "2027-01-14", "경영지원본부", "마감"],
+    ["TR-2026-120", "부산 중견기업 고객 세미나", "부산", "2026-12-31", "중견기업본부", "신청가능"],
+    ["TR-2026-132", "대전 예산 편성 실무 협의", "대전", "2027-01-08", "재무회계본부", "신청가능"],
+    ["TR-2026-124", "대구 공공 보안 관제 점검", "대구", "2027-01-04", "공공사업본부", "신청가능"],
+    ["TR-2026-136", "부산 고객사 계약 이행 점검", "부산", "2027-01-12", "엔터프라이즈본부", "마감"],
+  ];
+  // 행 노드는 한 번만 만들고 숨김 · 재배치만 한다 — 같은 행이 관찰마다 같은 DOM 노드(같은 element_id)로 남게
+  const ITEMS = SCHEDULES.map(([code, name, region, date, dept, status]) => {
+    const tr = document.createElement("tr");
+    for (const v of [code, name, region, date, dept, status]) tr.append(Object.assign(document.createElement("td"), { textContent: v }));
+    const closed = status === "마감";
+    const btn = Object.assign(document.createElement("button"), { type: "button", textContent: closed ? "마감" : "선택", disabled: closed });
+    btn.setAttribute("aria-label", code + (closed ? " 마감" : " 일정 선택"));
+    btn.setAttribute("aria-pressed", "false");
+    const td = document.createElement("td"); td.append(btn); tr.append(td);
+    const item = { code, name, region, date, dept, status, tr, btn };
+    tr.onclick = () => pickSchedule(item);  // 행 어디를 눌러도 선택 (버튼 클릭도 여기로 올라옴)
+    return item;
+  });
+  $("schedule-rows").append(...ITEMS.map((it) => it.tr));
+  const pickSchedule = (item) => {
+    if (item.status === "마감") { $("step1-err").textContent = "마감된 일정은 선택할 수 없습니다: " + item.code; return; }
+    if (state.schedule) { state.schedule.tr.classList.remove("picked"); state.schedule.btn.setAttribute("aria-pressed", "false"); }
+    state.schedule = item;
+    item.tr.classList.add("picked"); item.btn.setAttribute("aria-pressed", "true");
+    $("selected-schedule").textContent = "선택한 일정: " + item.code + " " + item.name + " (" + item.region + " · " + item.date + ")";
+    $("step1-err").textContent = "";
+  };
+  let dateSort = "none";
+  const renderSchedules = () => {
+    const term = $("schedule-search").value.trim(), region = $("region-filter").value;
+    const list = ITEMS.filter((it) => (region === "전체" || it.region === region) && (!term || it.name.includes(term) || it.code.includes(term)));
+    if (dateSort !== "none") list.sort((a, b) => dateSort === "asc" ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date));
+    for (const it of ITEMS) it.tr.hidden = true;
+    for (const it of list) { it.tr.hidden = false; $("schedule-rows").append(it.tr); }
+    $("schedule-empty").hidden = list.length > 0;
+  };
+  $("schedule-search").addEventListener("input", renderSchedules);
+  $("region-filter").addEventListener("change", renderSchedules);
+  $("sort-date").onclick = () => {
+    dateSort = dateSort === "asc" ? "desc" : "asc";
+    const asc = dateSort === "asc";
+    $("sort-date").textContent = asc ? "출발일 빠른 순 ▲" : "출발일 늦은 순 ▼";
+    $("sort-date").setAttribute("aria-label", "출발일 정렬: " + (asc ? "빠른 순 (누르면 늦은 순)" : "늦은 순 (누르면 빠른 순)"));
+    renderSchedules();
+  };
+  $("to-step2").onclick = () => {
+    if (!state.schedule) { $("step1-err").textContent = "일정을 먼저 선택하세요."; return; }
+    const s = state.schedule;
+    $("step2-schedule").textContent = "신청 일정: " + s.code + " " + s.name + " (" + s.region + " · " + s.date + ")";
+    show(2);
+    if (!state.session_extended) setTimeout(() => openModal("session-modal"), 600);
+  };
+
+  // ── 2단계: 결재자 자동완성 (ARIA combobox + listbox)
+  const APPROVERS = ["박지훈 팀장 (엔터프라이즈본부)", "김서연 부장 (금융사업본부)", "이도현 팀장 (공공사업본부)", "최유진 파트장 (경영지원본부)",
+                     "정민호 팀장 (엔터프라이즈본부)", "강하늘 차장 (중견기업본부)", "윤성민 부장 (인사총무본부)", "한지민 팀장 (재무회계본부)"];
+  const input = $("approver-input"), listbox = $("approver-list");
+  APPROVERS.forEach((name, i) => {
+    const li = Object.assign(document.createElement("li"), { id: "approver-opt-" + i, textContent: name });
+    li.setAttribute("role", "option"); li.setAttribute("aria-selected", "false");
+    li.onclick = () => chooseApprover(li);
+    listbox.append(li);
+  });
+  const options = () => [...listbox.children].filter((li) => !li.hidden);
+  const setActive = (li) => {
+    for (const o of listbox.children) o.classList.toggle("active", o === li);
+    if (li) input.setAttribute("aria-activedescendant", li.id); else input.removeAttribute("aria-activedescendant");
+  };
+  const openList = (open) => { listbox.hidden = !open; input.setAttribute("aria-expanded", String(open)); if (!open) setActive(null); };
+  const filterApprovers = () => {
+    const t = input.value.trim();
+    for (const li of listbox.children) li.hidden = !!t && !li.textContent.includes(t);
+    openList(options().length > 0);
+  };
+  const chooseApprover = (li) => {
+    state.approver = li.textContent; input.value = li.textContent;
+    for (const o of listbox.children) o.setAttribute("aria-selected", String(o === li));
+    $("selected-approver").textContent = "선택한 결재자: " + li.textContent;
+    openList(false);
+  };
+  input.addEventListener("focus", filterApprovers);
+  input.addEventListener("input", () => {
+    state.approver = null; $("selected-approver").textContent = "선택한 결재자: 없음";
+    filterApprovers();
+  });
+  input.addEventListener("keydown", (e) => {
+    const opts = options(), cur = opts.findIndex((li) => li.id === input.getAttribute("aria-activedescendant"));
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && opts.length) {
+      e.preventDefault(); openList(true);
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      setActive(opts[cur < 0 ? (step > 0 ? 0 : opts.length - 1) : (cur + step + opts.length) % opts.length]);
+    } else if (e.key === "Enter" && cur >= 0) { e.preventDefault(); chooseApprover(opts[cur]); }
+    else if (e.key === "Escape") openList(false);
+  });
+  document.addEventListener("click", (e) => { if (!$("approver-combo").contains(e.target)) openList(false); });
+
+  // ── 2단계: 탭 · 아코디언
+  for (const t of ["basic", "allowance"]) {
+    $("tab-" + t).onclick = () => {
+      for (const u of ["basic", "allowance"]) { $("tab-" + u).setAttribute("aria-selected", String(u === t)); $("panel-" + u).hidden = u !== t; }
+    };
+  }
+  $("acc-transport").onclick = () => {
+    const open = $("acc-transport").getAttribute("aria-expanded") !== "true";
+    $("acc-transport").setAttribute("aria-expanded", String(open));
+    $("acc-transport-body").hidden = !open;
+  };
+
+  // ── 2단계: 예산코드 검증 (만료 코드를 넣으면 새 코드를 안내)
+  const budgetMsg = (text, ok) => { $("budget-msg").textContent = text; $("budget-msg").className = ok ? "ok" : "error"; };
+  $("verify-budget").onclick = () => {
+    const code = $("budget-code").value.trim().toUpperCase();
+    state.budget_verified = code === "BUD-2026-Q4-BIZ";
+    if (code === "BUD-2025-OLD") {
+      state.budget_recovered_from_expired = true;
+      budgetMsg("만료된 예산코드입니다. 2026년 4분기 출장 신규 코드 BUD-2026-Q4-BIZ 를 입력하세요.", false);
+    } else if (state.budget_verified) {
+      state.budget_code = code;
+      budgetMsg("검증 완료: BUD-2026-Q4-BIZ", true);
+    } else budgetMsg("유효하지 않은 예산코드입니다.", false);
+  };
+  $("budget-code").addEventListener("input", () => {
+    if (state.budget_verified) { state.budget_verified = false; budgetMsg("예산코드가 바뀌었습니다. 다시 검증하세요.", false); }
+  });
+  $("to-step3").onclick = () => {
+    const errs = [];
+    if (!state.approver) errs.push("결재자를 목록에서 선택하세요");
+    if (!$("applicant-name").value.trim()) errs.push("기본 정보 탭에서 신청자 이름을 입력하세요");
+    if (!state.budget_verified) errs.push("예산코드를 검증하세요");
+    if (!state.session_extended) errs.push("세션을 연장하세요");
+    $("step2-err").textContent = errs.join(" · ");
+    if (!errs.length) show(3);
+  };
+
+  // ── 3단계: KTX 5호차 좌석 배치도 (캔버스에만 그린다)
+  const COLS = [["A", 96], ["B", 156], ["C", 276], ["D", 336]], W = 48, H = 34, TOP = 96, STEP = 42, ROWS = 8;
+  const SOLD = new Set(["1A", "3A", "4A", "7A", "8A", "1D", "3D", "5D", "6D", "8D", "1B", "4B", "6B", "8B", "2C", "5C", "7C"]);
+  const picked = new Set();
+  const c = $("ktx-canvas"), g = c.getContext("2d");
+  const cross = (x, y, w, h, pad) => {
+    g.beginPath(); g.moveTo(x + pad, y + pad); g.lineTo(x + w - pad, y + h - pad);
+    g.moveTo(x + w - pad, y + pad); g.lineTo(x + pad, y + h - pad); g.stroke();
+  };
+  const draw = () => {
+    g.clearRect(0, 0, c.width, c.height);
+    g.strokeStyle = "#888"; g.lineWidth = 1; g.strokeRect(0.5, 0.5, c.width - 1, c.height - 1);
+    g.textAlign = "center"; g.fillStyle = "#000"; g.font = "bold 15px system-ui";
+    g.fillText("KTX 5호차 (서울 → 부산) · 진행방향 ▲", c.width / 2, 26);
+    // 범례
+    g.font = "12px system-ui"; g.textAlign = "left";
+    for (const [x, fill, text, sold] of [[110, "#fff", "선택가능"], [210, "#c8c8c8", "예매완료", true], [310, "#2a7", "선택됨"]]) {
+      g.fillStyle = fill; g.fillRect(x, 42, 16, 14);
+      g.strokeStyle = "#555"; g.lineWidth = 1; g.strokeRect(x + 0.5, 42.5, 15, 13);
+      if (sold) cross(x, 42, 16, 14, 3);
+      g.fillStyle = "#000"; g.fillText(text, x + 22, 54);
+    }
+    // 열 머리글 · 통로
+    g.font = "bold 12px system-ui"; g.textAlign = "center";
+    for (const [text, x] of [["A (창가)", 120], ["B (통로)", 180], ["통로", 240], ["C (통로)", 300], ["D (창가)", 360]]) g.fillText(text, x, 84);
+    g.fillStyle = "#f1f1f1"; g.fillRect(214, TOP - 4, 52, (ROWS - 1) * STEP + H + 8);
+    // 좌석
+    for (let r = 1; r <= ROWS; r++) {
+      const y = TOP + (r - 1) * STEP;
+      g.fillStyle = "#000"; g.font = "13px system-ui"; g.textAlign = "center";
+      g.fillText(String(r), 60, y + H / 2 + 5); g.fillText(String(r), 420, y + H / 2 + 5);
+      for (const [col, x] of COLS) {
+        const id = r + col, sold = SOLD.has(id), on = picked.has(id);
+        g.fillStyle = sold ? "#c8c8c8" : on ? "#2a7" : "#fff"; g.fillRect(x, y, W, H);
+        g.strokeStyle = "#555"; g.lineWidth = 1; g.strokeRect(x + 0.5, y + 0.5, W - 1, H - 1);
+        if (sold) { g.strokeStyle = "#777"; g.lineWidth = 1.5; cross(x, y, W, H, 6); }
+        g.fillStyle = on ? "#fff" : sold ? "#333" : "#000"; g.font = "bold 14px system-ui";
+        g.fillText(id, x + W / 2, y + H / 2 + 5);
+      }
+    }
+  };
+  const seatAt = (px, py) => {
+    const r = Math.floor((py - TOP) / STEP) + 1, col = COLS.find(([, x]) => px >= x && px < x + W);
+    return py >= TOP && r <= ROWS && (py - TOP) % STEP < H && col ? r + col[0] : null;
+  };
+  const seatOrder = (a, b) => parseInt(a) - parseInt(b) || a.slice(-1).localeCompare(b.slice(-1));
+  c.addEventListener("click", (e) => {
+    const id = seatAt(e.offsetX, e.offsetY);
+    if (!id || SOLD.has(id)) return;
+    picked.has(id) ? picked.delete(id) : picked.add(id);
+    $("picked-seats").textContent = "선택한 좌석: " + ([...picked].sort(seatOrder).join(", ") || "없음");
+    draw();
+  });
+  $("submit-approval").onclick = async () => {
+    const seats = [...picked].sort(seatOrder);
+    $("step3-err").textContent = seats.length ? "" : "좌석을 1개 이상 선택하세요.";
+    if (!seats.length) return;
+    const body = {
+      notice_closed: state.notice_closed, session_extended: state.session_extended, schedule_code: state.schedule.code,
+      approver: state.approver, corp_card_increase: $("opt-corp-card").checked, receipt_mode: $("opt-receipt").value,
+      budget_code: state.budget_code, budget_recovered_from_expired: state.budget_recovered_from_expired,
+      seats, applicant: $("applicant-name").value.trim(),
+    };
+    try {
+      const res = await fetch("/submit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (!res.ok) throw new Error(String(res.status));
+      $("submit-status").textContent = "결재 상신 완료: " + body.schedule_code + " · 좌석 " + seats.join(", ");
+    } catch (e) {
+      $("submit-status").textContent = "결재 상신 전송 실패";
+    }
+  };
+  draw();
+</script>
+</body>
+</html>

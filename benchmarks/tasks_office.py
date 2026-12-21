@@ -34,6 +34,8 @@ from cuop.desktop.mcp import render
 
 DIR = m9.ROOT / "logs" / "office"
 COMPARE = m9.ROOT / "logs" / "compare"
+SPEED_BENCH = m9.ROOT / "logs" / "speed-bench"
+CLAUDE_ABC = m9.ROOT / "logs" / "claude-abc"
 WORD, EXCEL, PPT = "com.microsoft.Word", "com.microsoft.Excel", "com.microsoft.Powerpoint"
 PARAS = ["사과 문단은 첫째 문단입니다.", "바나나 문단은 둘째 문단입니다.", "체리 문단은 셋째 문단입니다."]
 CELLS = [["품목", "수량", "단가"], ["사과", 3, 1200], ["바나나", 5, 800], ["체리", 2, 3000], ["포도", 4, 2500]]
@@ -137,8 +139,14 @@ def _fixture(w: Any) -> bool:
     p = Path(unquote(urlparse(doc).path))  # 정확히 이 폴더의 cuop-test.<확장자> · 이 프로세스가 만든 표식 문서
     if p in _made or (p.parent == DIR and p.name in {f"{STEM}.{ext}" for _, ext in APPS.values()}):
         return True
-    # 비교 하네스(compare_codex_cu)의 문서 — 앞 run이 남겨 Word가 복구한 창도 표식이 있으면 시험 문서
-    return p.parent == COMPARE and p.name.startswith("report-") and p.suffix == ".docx" and _ours(p)
+    # 비교 하네스(compare_codex_cu · compare_speed)의 문서 — 앞 run이 남겨 복구한 창도 표식이 있으면 시험 문서
+    if p.parent == COMPARE and p.name.startswith("report-") and p.suffix == ".docx" and _ours(p):
+        return True
+    return (
+        p.parent in (SPEED_BENCH, CLAUDE_ABC)
+        and re.fullmatch(r"s[1-5]-[0-9a-f]{8}\.(docx|xlsx|pptx)", p.name) is not None
+        and _ours(p)
+    )
 
 
 async def open_doc(app: str, make_doc: Any = None) -> Path:
@@ -166,7 +174,10 @@ def _dont_save(pid: int, w: Any) -> bool:
     app = ax.app_element(pid)
     focused = ax.attr(app, "AXFocusedWindow")
     docs = [d for d in ax.attr(app, "AXWindows") or [] if ax.attr(d, "AXSubrole") == "AXStandardWindow"]
-    named = re.compile(rf"(?<![\w-]){re.escape(STEM)}(\.(docx|xlsx|pptx))?(?![\w.-])")  # cuop-test-notes는 아니다
+    stems = {STEM} | {p.stem for d in docs if (p := _doc_path(d)) is not None}
+    named = re.compile(
+        rf"(?<![\w-])({'|'.join(re.escape(s) for s in stems)})(\.(docx|xlsx|pptx))?(?![\w.-])"
+    )  # cuop-test-notes는 아니다
     about = (
         focused is not None
         and all(_fixture(d) for d in docs)  # 앱 창 목록에 없는 경고 — 열린 문서가 시험 문서뿐일 때만
