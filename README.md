@@ -1,3 +1,5 @@
+![CUOP — ComputerUseOptimizer](docs/benchmarks/assets/cuop-banner.png)
+
 # ComputerUseOptimizer (CUOP)
 
 > **구조화된 UI 트리(OS AX · Web DOM) + 목표 기반 Filter + Diff + Partial Vision**으로 AI Computer Use의 **속도 · 토큰 · 비용**을 줄이는 MCP 서버 & CLI 도구입니다.
