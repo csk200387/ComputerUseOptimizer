@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from cuop.desktop.cli import _parse_xy_point, _result_point  # pyright: ignore[reportPrivateUsage]
-from cuop.overlay.macos import CLICK_COMMANDS, ease_out_cubic, sharing_type, target_point
+from cuop.overlay.macos import CLICK_COMMANDS, HUD_IDLE_HIDE, ease_out_cubic, hud_idle_hide, sharing_type, target_point
 
 
 def test_target_point_prefers_explicit_point_over_bounds() -> None:
@@ -33,6 +33,13 @@ def test_sharing_type_defaults_to_none_and_supports_record_env() -> None:
     assert sharing_type({"CUOP_OVERLAY_RECORD": "0"}) == 0
     assert sharing_type({"CUOP_OVERLAY_RECORD": "1"}) == 1
     assert sharing_type({"CUOP_OVERLAY_RECORD": "true"}) == 1
+
+
+def test_hud_idle_hide_default_and_override() -> None:
+    assert hud_idle_hide({}) == HUD_IDLE_HIDE
+    assert hud_idle_hide({"CUOP_OVERLAY_IDLE_HIDE": "3.5"}) == 3.5
+    assert hud_idle_hide({"CUOP_OVERLAY_IDLE_HIDE": "0.1"}) == 0.5
+    assert hud_idle_hide({"CUOP_OVERLAY_IDLE_HIDE": "invalid"}) == HUD_IDLE_HIDE
 
 
 def test_cli_xy_and_result_point_helpers() -> None:

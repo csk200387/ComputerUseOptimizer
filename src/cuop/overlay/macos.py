@@ -31,7 +31,8 @@ RIPPLE_SIZE = 92.0
 GLIDE_DURATION = 0.22
 RIPPLE_DURATION = 0.48
 MARK_DURATION = 1.4
-CURSOR_IDLE_HIDE = 6.0
+CURSOR_IDLE_HIDE = 5.0
+HUD_IDLE_HIDE = 8.0
 
 CLICK_COMMANDS = frozenset(
     {
@@ -82,6 +83,18 @@ def sharing_type(env: Mapping[str, str] | None = None) -> int:
     """기본 0(NSWindowSharingNone — 에이전트 스크린샷 비노출). 데모 녹화용 `CUOP_OVERLAY_RECORD=1`이면 1(ReadOnly)."""
     src = os.environ if env is None else env
     return 1 if src.get("CUOP_OVERLAY_RECORD") in ("1", "on", "true") else 0
+
+
+def hud_idle_hide(env: Mapping[str, str] | None = None) -> float:
+    """마지막 단계 완료 후 HUD 패널을 자동으로 숨길 때까지의 유휴 시간(초). `CUOP_OVERLAY_IDLE_HIDE`로 조정."""
+    src = os.environ if env is None else env
+    raw = src.get("CUOP_OVERLAY_IDLE_HIDE")
+    if raw is None or not raw.strip():
+        return HUD_IDLE_HIDE
+    try:
+        return max(0.5, float(raw))
+    except ValueError:
+        return HUD_IDLE_HIDE
 
 
 def _start_app(path: Path) -> None:
@@ -224,6 +237,7 @@ def _start_app(path: Path) -> None:
         return NSScreen.screens()[0].frame().size.height
 
     share_mode = sharing_type()
+    panel_idle_hide = hud_idle_hide()
 
     def _panel(rect, level_offset: int = 0) -> NSPanel:
         p = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
@@ -303,8 +317,19 @@ def _start_app(path: Path) -> None:
             self.anim_to: tuple[float, float] | None = None
             self.anim_start = 0.0
             self.cursor_until = 0.0
+            self.active = False
+            self.panel_until = 0.0
 
-            self.panel.orderFrontRegardless()  # 활성화하지 않고 앞에 둔다
+        def _hide_all(self) -> None:
+            self.panel.orderOut_(None)
+            self.mark.orderOut_(None)
+            self.ripple.orderOut_(None)
+            self.cursor.orderOut_(None)
+            self.active = False
+            self.panel_until = 0.0
+            self.mark_until = 0.0
+            self.ripple_start = 0.0
+            self.cursor_until = 0.0
 
         def _place_cursor(self, ax: float, ay: float) -> None:
             ox = ax - CURSOR_TIP_X
@@ -334,13 +359,19 @@ def _start_app(path: Path) -> None:
                 self.ripple_start = now
 
         def handle(self, msg: dict) -> None:
-            self.last = time.monotonic()
+            now = time.monotonic()
+            self.last = now
             if msg.get("kind") == "quit":
                 AppHelper.stopEventLoop()
+                return
+            if msg.get("kind") == "hide":
+                self._hide_all()
                 return
             step, cmd, label = msg.get("step"), msg.get("command", "?"), msg.get("label") or ""
             pt = target_point(msg)
             if msg.get("phase") == "start":
+                self.active = True
+                self.panel_until = 0.0
                 self.head.setStringValue_(
                     f"CUOP · step {step}" + (f" · {msg['session']}" if msg.get("session") else "")
                 )
@@ -351,6 +382,8 @@ def _start_app(path: Path) -> None:
                     self._move_cursor(pt[0], pt[1], ripple=str(cmd) in CLICK_COMMANDS)
                 self.panel.orderFrontRegardless()
                 return
+            self.active = False
+            self.panel_until = now + panel_idle_hide
             badge = "✓" if msg.get("ok") else f"✗ {msg.get('code') or ''}"
             line = f"{step:>3} {badge} {cmd} {label}"
             self.now.setStringValue_(f"{badge} {cmd} {label}" + (f"  {msg['ms']} ms" if msg.get("ms") else ""))
@@ -404,13 +437,16 @@ def _start_app(path: Path) -> None:
                     self.ripple_view.setNeedsDisplay_(True)
                     animating = True
 
-            # 3) 강조 테두리 · 유휴 커서 정리
+            # 3) 강조 테두리 · 유휴 커서 · 유휴 HUD 패널 자동 숨김
             if self.mark_until and now > self.mark_until:
                 self.mark.orderOut_(None)
                 self.mark_until = 0.0
             if self.cursor_until and now > self.cursor_until:
                 self.cursor.orderOut_(None)
                 self.cursor_until = 0.0
+            if not self.active and self.panel_until and now > self.panel_until:
+                self.panel.orderOut_(None)
+                self.panel_until = 0.0
             if now - self.last > IDLE_EXIT:
                 AppHelper.stopEventLoop()
                 return
