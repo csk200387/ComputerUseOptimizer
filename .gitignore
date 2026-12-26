@@ -10,3 +10,16 @@ archive/
 .private/
 CLAUDE.local.md
 .DS_Store
+
+# 내부 문서 · 로컬 설정 — 공개 저장소에 올리지 않는다
+AGENTS.md
+CLAUDE.md
+.mcp.json
+benchmarks/results.md
+docs/presentation/
+docs/parity/*
+!docs/parity/PARITY.md
+docs/*.html
+docs/EXPERIMENTS.md
+docs/handoff-*.md
+docs/scenarios.md
