@@ -1266,6 +1266,10 @@ def session(
         if sid is None:
             raise CuopError("INVALID_ARGS", "session end needs an id (or --session / CUOP_SESSION)")
         m = store.end_session(sid)
+        from cuop.overlay import client as hud
+
+        if m.get("overlay") or hud.enabled(store.Namespace(sid)):
+            hud.send({"kind": "hide", "session": sid}, spawn=False)
         return {"session_id": sid, "ended_at": m["ended_at"]}
     if action == "list":
         return {"sessions": store.list_sessions()}

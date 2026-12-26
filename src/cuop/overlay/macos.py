@@ -1,12 +1,13 @@
 # pyright: basic
 # pyright: reportAttributeAccessIssue=false
-"""HUD · 커서 렌더러 — `python -m cuop.overlay.macos <socket>`.
+"""HUD · PC 커서 배지 렌더러 — `python -m cuop.overlay.macos <socket>`.
 
 클릭이 통과하고, 앞으로 나오지 않고, 기본 설정(`CUOP_OVERLAY_RECORD` 미설정)에서는 화면 캡처에 찍히지 않는다.
 
 - 오른쪽 위 패널: 단계 번호 · 명령 · 대상(role · 이름) · 결과, 최근 단계 5줄.
 - 대상 강조: 대상 영역에 색 테두리 창을 잠깐(1.4초) 띄운다.
-- 가상 커서 · 클릭 파문: 대상 중심(또는 `point`)으로 부드럽게 이동(60fps ease-out cubic)하고 클릭 파문을 그린다.
+- CUOP 배지: HUD 표시 중 실제 PC 커서 아래를 약 60fps로 따라간다(화면 아래쪽에서는 위로 배치).
+- 클릭 파문: 대상 중심(또는 `point`)에서 그린다.
 - accessory 앱(Dock 아이콘 없음) · 비활성 패널 · ignoresMouseEvents · sharingType none(녹화 시 `CUOP_OVERLAY_RECORD=1`).
 - 10분 동안 이벤트가 없으면 끝난다. 이벤트 = JSON {kind, phase, step, command, label, bounds, point, ok, code}.
 """
@@ -25,14 +26,14 @@ from pathlib import Path
 IDLE_EXIT = 600
 W, LINE = 380, 18
 ACCENT = (0.20, 0.52, 1.0)
-CURSOR_W, CURSOR_H = 88, 38
-CURSOR_TIP_X, CURSOR_TIP_Y = 6.0, 32.0
+BADGE_W, BADGE_H = 60, 26
+BADGE_OFFSET_X = 6.0
+BADGE_OFFSET_Y = 24.0
 RIPPLE_SIZE = 92.0
-GLIDE_DURATION = 0.22
 RIPPLE_DURATION = 0.48
 MARK_DURATION = 1.4
-CURSOR_IDLE_HIDE = 5.0
-HUD_IDLE_HIDE = 8.0
+HUD_IDLE_HIDE = 5.0
+STALE_ACTIVE_HIDE = 120.0
 
 CLICK_COMMANDS = frozenset(
     {
@@ -55,6 +56,19 @@ def ease_out_cubic(t: float) -> float:
     t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
     inv = 1.0 - t
     return 1.0 - inv * inv * inv
+
+
+def badge_origin(mx: float, my: float, screen_frame: tuple[float, float, float, float]) -> tuple[float, float]:
+    """Cocoa 전역 화면 좌표에서 실제 커서 아래 배지 창의 원점을 계산한다."""
+    sx, sy, sw, sh = screen_frame
+    ox = mx + BADGE_OFFSET_X - BADGE_W / 2.0
+    oy = my - BADGE_OFFSET_Y - BADGE_H
+    if oy < sy + 4.0:
+        oy = my + 8.0
+    min_x, min_y = sx + 4.0, sy + 4.0
+    max_x = max(min_x, sx + sw - BADGE_W - 4.0)
+    max_y = max(min_y, sy + sh - BADGE_H - 4.0)
+    return (min(max(ox, min_x), max_x), min(max(oy, min_y), max_y))
 
 
 def target_point(msg: Mapping[str, object]) -> tuple[float, float] | None:
@@ -97,6 +111,96 @@ def hud_idle_hide(env: Mapping[str, str] | None = None) -> float:
         return HUD_IDLE_HIDE
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+_OperationKey = str | tuple[int | None, str, str]
+
+
+def _operation_identity(msg: Mapping[str, object]) -> tuple[_OperationKey, int | None]:
+    raw_pid = msg.get("pid")
+    pid = raw_pid if isinstance(raw_pid, int) and raw_pid > 0 else None
+    op = msg.get("op")
+    # 구버전 end에는 session이 없으므로 step · command · pid로 짝을 찾는다.
+    key = op if isinstance(op, str) else (pid, str(msg.get("step")), str(msg.get("command")))
+    return key, pid
+
+
+class HUDState:
+    """HUD 표시 수명과 실행 중인 단계 관리(AppKit 없이 테스트 가능)."""
+
+    def __init__(self, panel_idle_hide: float | None = None) -> None:
+        self.panel_idle_hide = hud_idle_hide() if panel_idle_hide is None else panel_idle_hide
+        self.visible = False
+        self.last = time.monotonic()
+        self.panel_until = 0.0
+        self.mark_until = 0.0
+        self.ripple_start = 0.0
+        self.session: str | None = None
+        self.in_flight: dict[_OperationKey, tuple[int | None, float, str | None]] = {}
+        self.rippled_ops: dict[_OperationKey, tuple[float, float]] = {}
+
+    def _hide_all(self) -> None:
+        self.visible = False
+        self.in_flight.clear()
+        self.session = None
+        self.panel_until = 0.0
+        self.mark_until = 0.0
+        self.ripple_start = 0.0
+        self.rippled_ops.clear()
+
+    def handle_event(self, msg: Mapping[str, object], now: float) -> bool:
+        """렌더링할 유효한 단계 이벤트만 True. hide는 즉시 모든 표시를 닫는다."""
+        session = msg.get("session")
+        sid = session if isinstance(session, str) else None
+        if msg.get("kind") == "hide":
+            if sid is None or (self.session in (None, sid) and all(op[2] == sid for op in self.in_flight.values())):
+                self._hide_all()
+                self.last = now
+            return False
+        if msg.get("kind") != "step" or msg.get("command") == "mcp":
+            return False
+
+        key, pid = _operation_identity(msg)
+        if msg.get("phase") == "start":
+            self.in_flight[key] = (pid, now, sid)
+            self.visible = True
+            self.session = sid
+            self.panel_until = 0.0
+        elif msg.get("phase") == "end":
+            finished = self.in_flight.pop(key, None)
+            if finished is None:  # hide 이후 지연 도착한 end 등으로 다시 표시하지 않는다
+                return False
+            if self.in_flight:
+                self.session = next(reversed(self.in_flight.values()))[2]
+            else:
+                self.session = finished[2]
+                self.panel_until = now + self.panel_idle_hide
+        else:
+            return False
+        self.last = now
+        return True
+
+    def tick(self, now: float) -> None:
+        for key, (pid, started, _) in tuple(self.in_flight.items()):
+            if (pid is not None and not _pid_alive(pid)) or (pid is None and now - started >= STALE_ACTIVE_HIDE):
+                del self.in_flight[key]
+                self.rippled_ops.pop(key, None)
+                if not self.in_flight:
+                    self._hide_all()
+                    return
+                self.session = next(reversed(self.in_flight.values()))[2]
+        if not self.in_flight and self.panel_until and now >= self.panel_until:
+            self._hide_all()
+
+
 def _start_app(path: Path) -> None:
     import objc
     from AppKit import (
@@ -104,11 +208,17 @@ def _start_app(path: Path) -> None:
         NSBackingStoreBuffered,
         NSBezierPath,
         NSColor,
+        NSEvent,
         NSFont,
+        NSFontAttributeName,
+        NSForegroundColorAttributeName,
+        NSGraphicsContext,
         NSMakePoint,
         NSMakeRect,
         NSPanel,
+        NSRect,
         NSScreen,
+        NSShadow,
         NSStatusWindowLevel,
         NSString,
         NSTextField,
@@ -143,55 +253,32 @@ def _start_app(path: Path) -> None:
                 path.setLineWidth_(3)
                 path.stroke()
 
-    class _CursorView(NSView):
-        """전기 파랑 벡터 포인터 + 우측 소형 'CUOP' 배지."""
+    class _BadgeView(NSView):
+        """실제 PC 커서에 붙는 소형 'CUOP' 배지."""
 
-        def drawRect_(self, rect):  # noqa: N802
-            # 포인터 꼭짓점이 (CURSOR_TIP_X, CURSOR_TIP_Y) = (6, 32)에 정확히 맞는다
-            pts = [
-                (6.0, 32.0),
-                (6.0, 11.5),
-                (11.0, 16.5),
-                (14.5, 9.5),
-                (17.8, 11.1),
-                (14.4, 18.0),
-                (21.5, 18.0),
-            ]
-            # 은은한 그림자
-            shadow = NSBezierPath.bezierPath()
-            shadow.moveToPoint_(NSMakePoint(pts[0][0] + 1.2, pts[0][1] - 1.5))
-            for px, py in pts[1:]:
-                shadow.lineToPoint_(NSMakePoint(px + 1.2, py - 1.5))
-            shadow.closePath()
-            NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.35).setFill()
-            shadow.fill()
-
-            # 화살표 본체 + 흰색 외곽선
-            arrow = NSBezierPath.bezierPath()
-            arrow.moveToPoint_(NSMakePoint(*pts[0]))
-            for px, py in pts[1:]:
-                arrow.lineToPoint_(NSMakePoint(px, py))
-            arrow.closePath()
-            arrow.setLineJoinStyle_(1)  # NSRoundLineJoinStyle
-            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.98).setStroke()
-            arrow.setLineWidth_(3.2)
-            arrow.stroke()
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(*ACCENT, 0.98).setFill()
-            arrow.fill()
-
-            # 우측 소형 'CUOP' 배지
-            pill_rect = NSMakeRect(24.0, 7.0, 50.0, 18.0)
-            pill = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(pill_rect, 9.0, 9.0)
+        def drawRect_(self, rect: NSRect) -> None:  # noqa: N802
+            pill_rect = NSMakeRect(4.0, 3.0, 52.0, 20.0)
+            pill = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(pill_rect, 10.0, 10.0)
+            NSGraphicsContext.saveGraphicsState()
+            shadow = NSShadow.alloc().init()
+            shadow.setShadowOffset_((0.0, -1.0))
+            shadow.setShadowBlurRadius_(1.0)
+            shadow.setShadowColor_(NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.35))
+            shadow.set()
             NSColor.colorWithCalibratedRed_green_blue_alpha_(0.07, 0.10, 0.18, 0.92).setFill()
             pill.fill()
+            NSGraphicsContext.restoreGraphicsState()
             NSColor.colorWithCalibratedRed_green_blue_alpha_(*ACCENT, 0.95).setStroke()
             pill.setLineWidth_(1.5)
             pill.stroke()
             attrs = {
-                "NSFont": NSFont.boldSystemFontOfSize_(10.0),
-                "NSColor": NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.98),
+                NSFontAttributeName: NSFont.boldSystemFontOfSize_(10.0),
+                NSForegroundColorAttributeName: NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.98),
             }
-            NSString.stringWithString_("CUOP").drawAtPoint_withAttributes_(NSMakePoint(34.0, 9.5), attrs)
+            label = NSString.stringWithString_("CUOP")
+            size = label.sizeWithAttributes_(attrs)
+            origin = NSMakePoint((BADGE_W - size.width) / 2.0, (BADGE_H - size.height) / 2.0)
+            label.drawAtPoint_withAttributes_(origin, attrs)
 
     class _RippleView(NSView):
         """클릭 지점에서 번지는 이중 파문 링."""
@@ -236,8 +323,18 @@ def _start_app(path: Path) -> None:
     def _screen_h() -> float:
         return NSScreen.screens()[0].frame().size.height
 
+    def _screen_frame_for(mx: float, my: float) -> tuple[float, float, float, float]:
+        screens = NSScreen.screens()
+        f = screens[0].frame()
+        for screen in screens:
+            candidate = screen.frame()
+            sx, sy = candidate.origin.x, candidate.origin.y
+            if sx <= mx < sx + candidate.size.width and sy <= my < sy + candidate.size.height:
+                f = candidate
+                break
+        return f.origin.x, f.origin.y, f.size.width, f.size.height
+
     share_mode = sharing_type()
-    panel_idle_hide = hud_idle_hide()
 
     def _panel(rect, level_offset: int = 0) -> NSPanel:
         p = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
@@ -269,10 +366,10 @@ def _start_app(path: Path) -> None:
         f.cell().setLineBreakMode_(4)  # 끝을 …로
         return f
 
-    class HUD:
+    class HUD(HUDState):
         def __init__(self) -> None:
+            super().__init__()
             self.recent: list[str] = []
-            self.last = time.monotonic()
             frame = NSScreen.screens()[0].visibleFrame()
             h = LINE * 8 + 16
             self.panel = _panel(
@@ -301,97 +398,78 @@ def _start_app(path: Path) -> None:
                 NSColor.colorWithCalibratedRed_green_blue_alpha_(*ACCENT, 0.95),
             )
             self.mark.setContentView_(mv)
-            self.mark_until = 0.0
 
             # 클릭 파문 링
             self.ripple = _panel(NSMakeRect(0, 0, RIPPLE_SIZE, RIPPLE_SIZE), level_offset=1)
             self.ripple_view = _RippleView.alloc().initWithFrame_(NSMakeRect(0, 0, RIPPLE_SIZE, RIPPLE_SIZE))
             self.ripple.setContentView_(self.ripple_view)
-            self.ripple_start = 0.0
 
-            # 가상 커서 (가장 위)
-            self.cursor = _panel(NSMakeRect(0, 0, CURSOR_W, CURSOR_H), level_offset=2)
-            self.cursor.setContentView_(_CursorView.alloc().initWithFrame_(NSMakeRect(0, 0, CURSOR_W, CURSOR_H)))
-            self.cursor_pos: tuple[float, float] | None = None
-            self.anim_from: tuple[float, float] | None = None
-            self.anim_to: tuple[float, float] | None = None
-            self.anim_start = 0.0
-            self.cursor_until = 0.0
-            self.active = False
-            self.panel_until = 0.0
+            # 실제 PC 커서를 따라가는 CUOP 배지 (가장 위)
+            self.badge = _panel(NSMakeRect(0, 0, BADGE_W, BADGE_H), level_offset=2)
+            self.badge.setContentView_(_BadgeView.alloc().initWithFrame_(NSMakeRect(0, 0, BADGE_W, BADGE_H)))
+            self.badge_origin_pos: tuple[float, float] | None = None
+            self.badge_shown = False
 
         def _hide_all(self) -> None:
+            super()._hide_all()
             self.panel.orderOut_(None)
             self.mark.orderOut_(None)
             self.ripple.orderOut_(None)
-            self.cursor.orderOut_(None)
-            self.active = False
-            self.panel_until = 0.0
-            self.mark_until = 0.0
-            self.ripple_start = 0.0
-            self.cursor_until = 0.0
+            self.badge.orderOut_(None)
+            self.badge_origin_pos = None
+            self.badge_shown = False
 
-        def _place_cursor(self, ax: float, ay: float) -> None:
-            ox = ax - CURSOR_TIP_X
-            oy = _screen_h() - ay - CURSOR_TIP_Y
-            self.cursor.setFrameOrigin_(NSMakePoint(ox, oy))
-            self.cursor.orderFrontRegardless()
-            self.cursor_pos = (ax, ay)
+        def _sync_badge(self) -> None:
+            loc = NSEvent.mouseLocation()
+            origin = badge_origin(loc.x, loc.y, _screen_frame_for(loc.x, loc.y))
+            if origin != self.badge_origin_pos:
+                self.badge.setFrameOrigin_(NSMakePoint(*origin))
+                self.badge_origin_pos = origin
+            if not self.badge_shown:
+                self.badge.orderFrontRegardless()
+                self.badge_shown = True
 
-        def _move_cursor(self, ax: float, ay: float, *, ripple: bool = False) -> None:
-            now = time.monotonic()
-            if self.cursor_pos is None:
-                self._place_cursor(ax, ay)
-                self.anim_from = None
-                self.anim_to = None
-            else:
-                self.anim_from = self.cursor_pos
-                self.anim_to = (ax, ay)
-                self.anim_start = now
-            self.cursor_until = now + CURSOR_IDLE_HIDE
-            if ripple:
-                ox = ax - RIPPLE_SIZE / 2.0
-                oy = _screen_h() - ay - RIPPLE_SIZE / 2.0
-                self.ripple.setFrameOrigin_(NSMakePoint(ox, oy))
-                self.ripple_view.progress = 0.0
-                self.ripple_view.setNeedsDisplay_(True)
-                self.ripple.orderFrontRegardless()
-                self.ripple_start = now
+        def _trigger_ripple(self, ax: float, ay: float) -> None:
+            ox = ax - RIPPLE_SIZE / 2.0
+            oy = _screen_h() - ay - RIPPLE_SIZE / 2.0
+            self.ripple.setFrameOrigin_(NSMakePoint(ox, oy))
+            self.ripple_view.progress = 0.0
+            self.ripple_view.setNeedsDisplay_(True)
+            self.ripple.orderFrontRegardless()
+            self.ripple_start = time.monotonic()
 
         def handle(self, msg: dict) -> None:
-            now = time.monotonic()
-            self.last = now
             if msg.get("kind") == "quit":
+                self._hide_all()
                 AppHelper.stopEventLoop()
                 return
-            if msg.get("kind") == "hide":
-                self._hide_all()
+            if not self.handle_event(msg, time.monotonic()):
                 return
+            self._sync_badge()
             step, cmd, label = msg.get("step"), msg.get("command", "?"), msg.get("label") or ""
             pt = target_point(msg)
+            key, _ = _operation_identity(msg)
             if msg.get("phase") == "start":
-                self.active = True
-                self.panel_until = 0.0
                 self.head.setStringValue_(
                     f"CUOP · step {step}" + (f" · {msg['session']}" if msg.get("session") else "")
                 )
                 self.now.setStringValue_(f"▶ {cmd} {label}")
                 if b := msg.get("bounds"):
                     self._highlight(b)
-                if pt is not None:
-                    self._move_cursor(pt[0], pt[1], ripple=str(cmd) in CLICK_COMMANDS)
+                if pt is not None and str(cmd) in CLICK_COMMANDS:
+                    self._trigger_ripple(*pt)
+                    self.rippled_ops[key] = pt
                 self.panel.orderFrontRegardless()
                 return
-            self.active = False
-            self.panel_until = now + panel_idle_hide
             badge = "✓" if msg.get("ok") else f"✗ {msg.get('code') or ''}"
             line = f"{step:>3} {badge} {cmd} {label}"
             self.now.setStringValue_(f"{badge} {cmd} {label}" + (f"  {msg['ms']} ms" if msg.get("ms") else ""))
             self.recent = [line, *self.recent][:5]
             for row, text in zip(self.rows, [*self.recent, *[""] * 5], strict=False):
                 row.setStringValue_(text)
-            if pt is not None and self.cursor_pos != pt:
-                self._move_cursor(pt[0], pt[1], ripple=str(cmd) in CLICK_COMMANDS)
+            started_pt = self.rippled_ops.pop(key, None)
+            if pt is not None and str(cmd) in CLICK_COMMANDS and started_pt != pt:
+                self._trigger_ripple(*pt)
             self.panel.orderFrontRegardless()
 
         def _highlight(self, b: dict) -> None:
@@ -407,23 +485,15 @@ def _start_app(path: Path) -> None:
             self.mark.orderFrontRegardless()
             self.mark_until = time.monotonic() + MARK_DURATION
 
-        def tick(self) -> None:
-            now = time.monotonic()
+        def tick(self, now: float | None = None) -> None:
+            now = time.monotonic() if now is None else now
+            super().tick(now)
             animating = False
 
-            # 1) 커서 부드러운 이동 보간
-            if self.anim_from is not None and self.anim_to is not None:
-                t = (now - self.anim_start) / GLIDE_DURATION
-                if t >= 1.0:
-                    self._place_cursor(self.anim_to[0], self.anim_to[1])
-                    self.anim_from = None
-                    self.anim_to = None
-                else:
-                    e = ease_out_cubic(t)
-                    nx = self.anim_from[0] + (self.anim_to[0] - self.anim_from[0]) * e
-                    ny = self.anim_from[1] + (self.anim_to[1] - self.anim_from[1]) * e
-                    self._place_cursor(nx, ny)
-                    animating = True
+            # 1) HUD 표시 중 실제 PC 커서 추적
+            if self.visible:
+                self._sync_badge()
+                animating = True
 
             # 2) 클릭 파문 애니메이션
             if self.ripple_start > 0.0:
@@ -437,17 +507,12 @@ def _start_app(path: Path) -> None:
                     self.ripple_view.setNeedsDisplay_(True)
                     animating = True
 
-            # 3) 강조 테두리 · 유휴 커서 · 유휴 HUD 패널 자동 숨김
+            # 3) 강조 테두리 자동 숨김 (전체 유휴 숨김은 HUDState에서 처리)
             if self.mark_until and now > self.mark_until:
                 self.mark.orderOut_(None)
                 self.mark_until = 0.0
-            if self.cursor_until and now > self.cursor_until:
-                self.cursor.orderOut_(None)
-                self.cursor_until = 0.0
-            if not self.active and self.panel_until and now > self.panel_until:
-                self.panel.orderOut_(None)
-                self.panel_until = 0.0
-            if now - self.last > IDLE_EXIT:
+            if not self.in_flight and now - self.last > IDLE_EXIT:
+                self._hide_all()
                 AppHelper.stopEventLoop()
                 return
             AppHelper.callLater(0.016 if animating else 0.15, self.tick)

@@ -59,7 +59,7 @@ def set_enabled(ns: Namespace, on: bool) -> dict[str, Any]:
         scope = "global"
     if not on:
         send({"kind": "quit"}, spawn=False)
-    return {"enabled": on, "scope": scope, "rendered": on and ensure_running()}
+    return {"enabled": on, "scope": scope, "rendered": on and ensure_running(wait=0)}
 
 
 def ensure_running(wait: float = 3.0) -> bool:

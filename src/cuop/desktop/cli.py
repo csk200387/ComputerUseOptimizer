@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any, NoReturn
 
@@ -233,7 +234,7 @@ def run(argv: list[str]) -> tuple[dict[str, Any], int]:
     return observed(name, ctx, ns, g)
 
 
-QUIET = frozenset({"version", "skills", "trace", "session", "cursor-overlay", "status", "permissions", "help"})
+QUIET = frozenset({"version", "skills", "trace", "session", "cursor-overlay", "status", "permissions", "help", "mcp"})
 
 
 def _parse_xy_point(raw: Any) -> dict[str, float] | None:
@@ -314,16 +315,23 @@ def observed(name: str, ctx: C.Ctx, args: dict[str, Any], g: dict[str, Any]) -> 
         step = trace.next_step(ns) if path else int(time.time() * 10) % 100000 if show else 0  # trace 없으면 잠금 없이
     except OSError:
         step = 0
-    if show:
-        hud.send({"kind": "step", "phase": "start", "step": step, "command": name, "label": label,
-                  "bounds": target.get("bounds"), "point": point, "session": ctx.session})  # fmt: skip
-    env, code = dispatch(name, ctx, args, g)
-    if show:
-        err: dict[str, Any] = env.get("error") or {}
-        end_point = point or _result_point(env)
-        hud.send({"kind": "step", "phase": "end", "step": step, "command": name, "label": label, "ok": env["ok"],
-                  "code": err.get("code"), "point": end_point, "ms": round((time.time() - started) * 1000)},
-                 spawn=False)  # fmt: skip
+    event: dict[str, Any] | None = (
+        {"kind": "step", "step": step, "command": name, "label": label, "session": ctx.session,
+         "pid": os.getpid(), "op": uuid.uuid4().hex} if show else None
+    )  # fmt: skip
+    env: dict[str, Any] | None = None
+    try:
+        if event is not None:
+            hud.send({**event, "phase": "start", "bounds": target.get("bounds"), "point": point})
+        env, code = dispatch(name, ctx, args, g)
+    finally:
+        if event is not None:
+            err: dict[str, Any] = (env.get("error") or {}) if env is not None else {"code": "INTERNAL"}
+            end_point = point or (_result_point(env) if env is not None else None)
+            hud.send({**event, "phase": "end", "ok": env["ok"] if env is not None else False,
+                      "code": err.get("code"), "point": end_point, "ms": round((time.time() - started) * 1000)},
+                     spawn=False)  # fmt: skip
+    assert env is not None
     if path is not None:
         try:
             ev = trace.event(name, args, env, started, step)
