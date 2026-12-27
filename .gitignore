@@ -19,6 +19,7 @@ benchmarks/results.md
 docs/presentation/
 docs/parity/*
 !docs/parity/PARITY.md
+!docs/parity/PARITY_WINDOWS.md
 docs/*.html
 docs/EXPERIMENTS.md
 docs/handoff-*.md
