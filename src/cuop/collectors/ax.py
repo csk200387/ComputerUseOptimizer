@@ -8,7 +8,6 @@
 """
 
 import ctypes
-import os
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -49,6 +48,8 @@ from Quartz import (
 )
 
 from cuop.desktop.errors import CuopError
+from cuop.desktop.store import allow_list as allow_list
+from cuop.desktop.store import allowed_bundle
 from cuop.schema import Bounds, Role, State, UIElementNode
 
 _AX = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
@@ -472,18 +473,6 @@ def allowed(pid: int) -> None:
     실험 중 화면의 다른 앱(메신저 등)이 관찰로 모델에 가지 않게(M9 Codex 리뷰 #1). 비어 있으면 제한 없음."""
     ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
     allowed_bundle(str(ra.bundleIdentifier() or "") if ra is not None else "")
-
-
-def allow_list() -> set[str] | None:
-    raw = os.environ.get("CUOP_ALLOW_APPS", "").strip()
-    return {x.strip() for x in raw.split(",")} if raw else None
-
-
-def allowed_bundle(bid: str | None) -> None:
-    allow = allow_list()
-    if allow is not None and (bid or "") not in allow:
-        raise CuopError("POLICY_DENIED", "this app is outside the allowed apps for this session",
-                        details={"kind": "app_not_allowed"})  # fmt: skip
 
 
 def app_element(pid: int) -> Any:

@@ -1,6 +1,7 @@
 """Office 시험(OFFICE_BRIEF.md)에서 고친 headed 입력 — OS 호출은 가짜로 바꾼다."""
 # pyright: reportPrivateUsage=false
 
+import sys
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +11,8 @@ import pytest
 from cuop.desktop import actions as A
 from cuop.desktop.errors import CuopError
 from cuop.schema import Role, State, UIElementNode
+
+MACOS_ONLY = pytest.mark.skipif(sys.platform != "darwin", reason="macOS AX/CGEvent test")
 
 TARGET, EDITOR, BUTTON, WINDOW, APP = object(), object(), object(), object(), object()
 
@@ -234,6 +237,7 @@ def test_window_screenshot_reports_origin(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert "origin" not in data
 
 
+@MACOS_ONLY
 def test_mouse_click_rechecks_owner_right_before_posting(monkeypatch: pytest.MonkeyPatch) -> None:
     """활성화 뒤에도 그 점의 주인이 바뀌면(다른 앱 창이 덮음) 이벤트를 보내지 않는다(Codex Office 리뷰 P1)."""
     from cuop.collectors import ax_actions as X
@@ -303,12 +307,16 @@ def test_fixture_writer_never_replaces_a_foreign_file(monkeypatch: pytest.Monkey
     assert (tmp_path / "cuop-test.docx").read_bytes() == b"user data"
     target = tmp_path / "elsewhere.pptx"
     target.write_bytes(b"keep")
-    (tmp_path / "cuop-test.pptx").symlink_to(target)
+    try:
+        (tmp_path / "cuop-test.pptx").symlink_to(target)
+    except OSError:
+        return  # Windows에서 개발자 모드/관리자 권한이 없으면 symlink 생성이 불가
     with pytest.raises(RuntimeError):
         T.make("pptx")
     assert target.read_bytes() == b"keep"
 
 
+@MACOS_ONLY
 def test_cg_windows_keep_modal_panels(monkeypatch: pytest.MonkeyPatch) -> None:
     """샌드박스 앱(Word)의 열기 패널은 CG 레이어 8 — 일반 창과 함께 앱 창으로 본다(메뉴 · 상태 막대 레이어는 뺀다)."""
     from cuop.collectors import ax
@@ -322,6 +330,7 @@ def test_cg_windows_keep_modal_panels(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [w["kCGWindowNumber"] for w in ax.cg_windows()] == [1, 2]
 
 
+@MACOS_ONLY
 def test_pick_window_prefers_document_over_unfocused_panel(monkeypatch: pytest.MonkeyPatch) -> None:
     from cuop.collectors import ax
 
@@ -337,6 +346,7 @@ def test_pick_window_prefers_document_over_unfocused_panel(monkeypatch: pytest.M
     assert pick is not None and pick.id == 1
 
 
+@MACOS_ONLY
 def test_allow_list_blocks_launch_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
     from cuop.collectors import ax
 
@@ -356,6 +366,7 @@ def test_inline_screenshot_size_is_points_and_capped() -> None:
     assert inline_size(400, 300, 1.0) == (400, 300)  # 이미 작으면 그대로
 
 
+@MACOS_ONLY
 def test_untargeted_key_respects_allow_list(monkeypatch: pytest.MonkeyPatch) -> None:
     """press에 앱 · 창이 없으면 키는 맨 앞 앱으로 간다 — 그 앱이 허용 목록 밖이면 보내지 않는다(INSTRUCTIONS 리뷰)."""
     from cuop.collectors import ax_actions as X

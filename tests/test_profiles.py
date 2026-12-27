@@ -2,6 +2,7 @@
 # pyright: reportPrivateUsage=false
 
 import json
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,8 @@ from cuop.optimizer.compress import render_diff
 from cuop.optimizer.diff import diff as tree_diff
 from cuop.optimizer.filter import task_filter
 from cuop.schema import Bounds, Role, State, UIElementNode, UISnapshot
+
+MACOS_ONLY = pytest.mark.skipif(sys.platform != "darwin", reason="macOS AX/CGEvent test")
 
 
 @pytest.fixture(autouse=True)
@@ -2291,6 +2294,7 @@ def test_ppt_multilocale_notizen_folie_and_remarques_digit_rejection(monkeypatch
     assert A._slide_editor_for(42, layout_ok, "AXLayoutArea") == (scroll_ok, layout_ok)
 
 
+@MACOS_ONLY
 def test_mouse_click_enforces_deadline_before_event_post_and_headed_click_propagates_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2424,6 +2428,7 @@ def test_skeleton_retains_shallow_landmark_when_deep_pin_ancestors_exceed_budget
     assert "slide_editor=@s1:e10" in out
 
 
+@MACOS_ONLY
 def test_ax_description_preserved_and_excluded_when_title_and_description_coexist(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -7,19 +7,19 @@
     snapshots/<sid>.json        — Snapshot (refmap)
     views/<key>.json            — 에이전트가 이미 받은 뷰와 키별 revision(텍스트 형식 Diff 기준)
     session.json                — 세션 매니페스트 (sessions/ 아래만)
-여러 CLI 프로세스가 같은 namespace를 쓰므로 쓰기는 namespace의 lock 파일(fcntl.flock)로 직렬화한다.
+여러 CLI 프로세스가 같은 namespace를 쓰므로 쓰기는 namespace의 lock 파일(POSIX flock / Windows msvcrt)로 직렬화한다.
 """
 
-import fcntl
 import json
 import os
 import re
 import secrets
+import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -78,6 +78,21 @@ def state_root() -> Path:
     return Path(raw) if raw else Path.home() / ".cuop"
 
 
+def allow_list() -> set[str] | None:
+    raw = os.environ.get("CUOP_ALLOW_APPS", "").strip()
+    return {x.strip() for x in raw.split(",")} if raw else None
+
+
+def allowed_bundle(bid: str | None) -> None:
+    allow = allow_list()
+    if allow is not None and (bid or "") not in allow:
+        raise CuopError(
+            "POLICY_DENIED",
+            "this app is outside the allowed apps for this session",
+            details={"kind": "app_not_allowed"},
+        )
+
+
 def parse_ref(text: str) -> tuple[str, str]:
     """`@s7:e42` → ("s7", "e42"). bare `@e42`는 어느 스냅샷인지 몰라 거부한다(agent-desktop과 같음)."""
     if m := REF.match(text.strip()):
@@ -87,6 +102,37 @@ def parse_ref(text: str) -> tuple[str, str]:
         f"{text!r} is not a qualified ref; use the @<snapshot_id>:eN form a snapshot printed",
         details={"kind": "unqualified_ref" if re.match(r"^@?e[0-9]+$", text.strip()) else "malformed_ref"},
     )
+
+
+def _lock_file(f: IO[Any], *, nonblocking: bool = False) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        while True:
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if nonblocking:
+                    raise BlockingIOError from exc
+                time.sleep(0.01)
+    else:
+        import fcntl
+
+        fcntl.flock(f, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+
+
+def _unlock_file(f: IO[Any]) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f, fcntl.LOCK_UN)
 
 
 class Namespace:
@@ -105,12 +151,12 @@ class Namespace:
     # --- 잠금 · JSON ---
     @contextmanager
     def lock(self) -> Generator[None]:
-        with (self.dir / ".lock").open("a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        with (self.dir / ".lock").open("a+b") as f:
+            _lock_file(f)
             try:
                 yield
             finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+                _unlock_file(f)
 
     def _read(self, name: str) -> Any:
         try:
@@ -122,9 +168,10 @@ class Namespace:
         path = self.dir / name
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        fd = os.open(
-            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-        )  # 남이 미리 만든 링크를 따라가지 않게
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if sys.platform != "win32":
+            flags |= os.O_NOFOLLOW  # 남이 미리 만든 링크를 따라가지 않게
+        fd = os.open(tmp, flags, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
         tmp.replace(path)  # 원자적 교체 — 읽는 쪽이 반쯤 쓴 파일을 보지 않게
@@ -299,15 +346,25 @@ def gc_sessions(ended_only: bool, older_than: float | None) -> list[str]:
         d = state_root() / "sessions" / m["id"]
         if d.is_symlink() or not d.is_dir():
             continue
-        with (d / ".lock").open("a") as f:
+        should_remove = False
+        with (d / ".lock").open("a+b") as f:
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 지금 쓰는 프로세스가 있으면 건너뛴다
+                _lock_file(f, nonblocking=True)  # 지금 쓰는 프로세스가 있으면 건너뛴다
             except BlockingIOError:
                 continue
-            recent = now - max((p.stat().st_mtime for p in d.rglob("*") if p.is_file() and p.name != ".lock"),
-                               default=m["created_at"]) < LIVENESS  # fmt: skip
-            if recent and not (ended_only and ended):
-                continue
+            try:
+                recent = now - max((p.stat().st_mtime for p in d.rglob("*") if p.is_file() and p.name != ".lock"),
+                                   default=m["created_at"]) < LIVENESS  # fmt: skip
+                if recent and not (ended_only and ended):
+                    continue
+                if sys.platform != "win32":
+                    shutil.rmtree(d, ignore_errors=True)
+                    removed.append(m["id"])
+                else:
+                    should_remove = True
+            finally:
+                _unlock_file(f)
+        if should_remove:
             shutil.rmtree(d, ignore_errors=True)
             removed.append(m["id"])
     return removed

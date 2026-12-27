@@ -23,6 +23,7 @@ def _resp(answers: dict[str, Any], i: int = 10, o: int = 5) -> bytes:
 def test_key_from_env_or_hermes_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     assert jev._key() is None and not jev.enabled()
     (tmp_path / ".hermes").mkdir()
     (tmp_path / ".hermes" / ".env").write_text(f"OTHER=1\nexport TYPESAFE_API_KEY='{FAKE}'\n")

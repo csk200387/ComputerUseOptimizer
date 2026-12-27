@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ def sock_path() -> Path:
     import hashlib
 
     h = hashlib.sha1(str(state_root()).encode()).hexdigest()[:10]
+    if sys.platform == "win32":
+        return Path(tempfile.gettempdir()) / f"cuop-{h}.sock"
     d = Path("/tmp") / f"cuop-{os.getuid()}"
     d.mkdir(mode=0o700, exist_ok=True)
     st = d.stat()
@@ -89,6 +92,8 @@ def ensure_running(wait: float = 3.0) -> bool:
 
 
 def _alive() -> bool:
+    if sys.platform == "win32":
+        return False
     p = sock_path()
     if not p.exists():
         return False
@@ -102,6 +107,8 @@ def _alive() -> bool:
 
 def send(msg: dict[str, Any], spawn: bool = True) -> bool:
     """이벤트 하나. 렌더러가 없으면(spawn이면 띄운 뒤) 보낸다. 어떤 실패도 명령을 막지 않는다."""
+    if sys.platform == "win32":
+        return False
     try:
         if spawn and not ensure_running():
             return False

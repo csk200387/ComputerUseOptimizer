@@ -12,21 +12,27 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import zlib
 from pathlib import Path
 from typing import Any
 
-from AppKit import NSRunningApplication
+if sys.platform == "darwin":
+    from AppKit import NSRunningApplication
 
-from cuop.collectors.macos import MacCollector
+    from cuop.collectors.macos import MacCollector
+else:
+    NSRunningApplication: Any = None
+    MacCollector: Any = None
+
 from cuop.schema import Role, State, UIElementNode
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "logs" / "m9"
 CFT = Path.home() / "Library/Caches/ms-playwright/chromium-1248/chrome-mac-arm64/Google Chrome for Testing.app"
-COL = MacCollector()  # 요소 id는 수집기 인스턴스마다 따로 — 관찰과 클릭이 같은 인스턴스를 쓰게
+COL: Any = MacCollector() if MacCollector is not None else None  # 요소 id는 수집기 인스턴스마다 따로 — 관찰과 클릭이 같은 인스턴스를 쓰게
 _launched: dict[str, list[tuple[int, int | None]]] = {}  # 번들 ID → 이 하네스가 띄운 (pid, 프로세스 시작 시각)
 _tmp: list[Path] = []
 

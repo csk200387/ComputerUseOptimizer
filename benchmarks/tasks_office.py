@@ -19,18 +19,26 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 import tasks_m9 as m9
-from ApplicationServices import AXUIElementPerformAction, AXUIElementSetAttributeValue
 from docx import Document
 from openpyxl import Workbook, load_workbook
 from oracle_compare import screenshot_tokens, tokens
 from pptx import Presentation
 
-from cuop.collectors import ax
 from cuop.desktop.mcp import render
+
+if sys.platform == "darwin":
+    from ApplicationServices import AXUIElementPerformAction, AXUIElementSetAttributeValue
+
+    from cuop.collectors import ax
+else:
+    AXUIElementPerformAction: Any = None
+    AXUIElementSetAttributeValue: Any = None
+    ax: Any = SimpleNamespace(attr=None, app_element=None)
 
 DIR = m9.ROOT / "logs" / "office"
 COMPARE = m9.ROOT / "logs" / "compare"
@@ -60,7 +68,11 @@ def _ours(path: Path) -> bool:
         if path.suffix == ".docx":
             return Document(str(path)).core_properties.subject == MARK
         if path.suffix == ".xlsx":
-            return load_workbook(path, read_only=True).properties.subject == MARK
+            wb = load_workbook(path, read_only=True)
+            try:
+                return wb.properties.subject == MARK
+            finally:
+                wb.close()
         return Presentation(str(path)).core_properties.subject == MARK
     except Exception:  # noqa: BLE001 — 깨진 파일 · 다른 형식
         return False
