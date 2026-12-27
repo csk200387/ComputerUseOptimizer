@@ -449,7 +449,7 @@ def _menu_command(ctx: C.Ctx, args: dict[str, Any]) -> bool:
     except CuopError:
         return False
     m = C.ax()
-    return entry.raw_role.startswith("AXMenuItem") and not any(
+    return (entry.raw_role.startswith("AXMenuItem") or entry.role == "menuitem") and not any(
         m.attr(c, "AXRole") == "AXMenu" for c in m.attr(el, "AXChildren") or ()
     )
 

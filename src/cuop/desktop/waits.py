@@ -1,5 +1,6 @@
 """`wait` 명령 · 전역 `--wait-for/--wait-for-gone` · `batch` (agent-desktop commands-system.md)."""
 
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from cuop.desktop.commands import (
     _is_exhaustive,  # pyright: ignore[reportPrivateUsage]
     _pid_alive_state,  # pyright: ignore[reportPrivateUsage]
     _role_query,  # pyright: ignore[reportPrivateUsage]
+    _shell_app,  # pyright: ignore[reportPrivateUsage]
     annotate_tree,
     ax,
     check_process_generation,
@@ -26,6 +28,26 @@ from cuop.schema import Role, State, UIElementNode
 
 POLL = 0.2
 _ORIG_SNAPSHOT = snapshot
+
+
+def _io() -> Any:
+    if sys.platform == "win32":
+        from cuop.collectors import win_actions
+
+        return win_actions
+    from cuop.collectors import ax_actions
+
+    return ax_actions
+
+
+def _sys() -> Any:
+    if sys.platform == "win32":
+        from cuop.collectors import win_system
+
+        return win_system
+    from cuop.collectors import ax_system
+
+    return ax_system
 EVENTS = ("window-opened", "window-closed", "app-launched", "app-terminated", "focus-changed", "surface-appeared",
           "surface-dismissed")  # fmt: skip
 
@@ -200,10 +222,10 @@ def scope_of(ctx: Ctx, command: str, args: dict[str, Any]) -> Scope:
     if surface not in SURFACES:
         raise CuopError("INVALID_ARGS", f"unknown surface {surface!r}", details={"supported_surfaces": list(SURFACES)})
     if surface == "dock":
-        dock = m.find_app("com.apple.dock")
+        dock = m.find_app(_shell_app(m, "DOCK_APP", "com.apple.dock"))
         return Scope(dock.pid, None, "dock", dock.name, dock.bundle_id, m.process_start(dock.pid))
     if surface == "menu-bar-extras" and not args.get("app"):
-        cc = m.find_app("com.apple.controlcenter")
+        cc = m.find_app(_shell_app(m, "EXTRAS_APP", "com.apple.controlcenter"))
         return Scope(cc.pid, None, "menu-bar-extras", cc.name, cc.bundle_id, m.process_start(cc.pid))
     if wid := args.get("window_id"):
         wid_num = int(str(wid).removeprefix("w-"))
@@ -301,7 +323,7 @@ def wait(
         init_running = _need_allowed_app(app, running=True)
         from pathlib import Path
 
-        from cuop.collectors import ax_system
+        sys_mod = _sys()
 
         tainted_names: set[str] = set()
 
@@ -343,9 +365,7 @@ def wait(
             return cand in names
 
         def all_raw() -> list[tuple[Any, tuple[str, str, str]]]:
-            return [
-                (el, (r["app_name"] or "", r["title"] or "", r["body"] or "")) for el, r in ax_system.notifications()
-            ]
+            return [(el, (r["app_name"] or "", r["title"] or "", r["body"] or "")) for el, r in sys_mod.notifications()]
 
         seen_rows: set[tuple[str, str, str]] = set()
         seen_els: list[Any] = []
@@ -439,15 +459,17 @@ def wait(
             raise CuopError("APP_NOT_FOUND", "no app to watch for menus")
         m.allowed(a.pid)  # 대상을 안 주면 맨 앞 앱 — 허용 목록 밖이면 메뉴 상태도 읽지 않는다
         pstart = m.process_start(a.pid)
-        from cuop.collectors import ax_actions
+        io = _io()
 
         def menu_check() -> Any:
             if not _pid_still_valid(m, a.pid, pstart):
                 return None
-            if ax_actions.open_surfaces is ax_actions._ORIG_OPEN_SURFACES:  # pyright: ignore[reportPrivateUsage]
-                surfs, ok = ax_actions.open_surfaces_checked(a.pid, None)
+            if hasattr(io, "open_surfaces_checked") and getattr(io, "open_surfaces", None) is getattr(
+                io, "_ORIG_OPEN_SURFACES", object()
+            ):
+                surfs, ok = io.open_surfaces_checked(a.pid, None)
             else:
-                surfs, ok = ax_actions.open_surfaces(a.pid, None), True
+                surfs, ok = io.open_surfaces(a.pid, None), True
             if not _pid_still_valid(m, a.pid, pstart):
                 return None
             is_open = "menu" in surfs
@@ -682,7 +704,7 @@ def _surfaces_checked(pid: int | None, proc_start: int | None = None) -> tuple[s
     m = ax()
     if not _pid_still_valid(m, pid, proc_start):
         return set(), False
-    from cuop.collectors import ax_actions
+    io = _io()
 
     if hasattr(m, "verified_focused_window_checked") and getattr(m, "verified_focused_window", None) is getattr(
         m, "_ORIG_VERIFIED_FOCUSED_WINDOW", object()
@@ -692,10 +714,12 @@ def _surfaces_checked(pid: int | None, proc_start: int | None = None) -> tuple[s
         verify = getattr(m, "verified_focused_window", None)
         win = verify(pid) if callable(verify) else m.attr(m.AXUIElementCreateApplication(pid), "AXFocusedWindow")
         fw_ok = True
-    if ax_actions.open_surfaces is ax_actions._ORIG_OPEN_SURFACES:  # pyright: ignore[reportPrivateUsage]
-        surfs, s_ok = ax_actions.open_surfaces_checked(pid, win)
+    if hasattr(io, "open_surfaces_checked") and getattr(io, "open_surfaces", None) is getattr(
+        io, "_ORIG_OPEN_SURFACES", object()
+    ):
+        surfs, s_ok = io.open_surfaces_checked(pid, win)
     else:
-        surfs, s_ok = ax_actions.open_surfaces(pid, win), True
+        surfs, s_ok = io.open_surfaces(pid, win), True
     if not _pid_still_valid(m, pid, proc_start):
         return set(), False
     return set(surfs), fw_ok and s_ok
