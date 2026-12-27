@@ -134,7 +134,9 @@ def _operation_identity(msg: Mapping[str, object]) -> tuple[_OperationKey, int |
 
 
 class HUDState:
-    """HUD 표시 수명과 실행 중인 단계 관리(AppKit 없이 테스트 가능)."""
+    """HUD 표시 수명과 실행 중인 단계 관리(AppKit 없이 테스트 가능). Windows 렌더러도 쓴다."""
+
+    pid_alive = staticmethod(_pid_alive)  # Windows는 바꿔 끼운다 — 거기서 os.kill(pid, 0)은 Ctrl+C 전송이다
 
     def __init__(self, panel_idle_hide: float | None = None) -> None:
         self.panel_idle_hide = hud_idle_hide() if panel_idle_hide is None else panel_idle_hide
@@ -190,7 +192,7 @@ class HUDState:
 
     def tick(self, now: float) -> None:
         for key, (pid, started, _) in tuple(self.in_flight.items()):
-            if (pid is not None and not _pid_alive(pid)) or (pid is None and now - started >= STALE_ACTIVE_HIDE):
+            if (pid is not None and not self.pid_alive(pid)) or (pid is None and now - started >= STALE_ACTIVE_HIDE):
                 del self.in_flight[key]
                 self.rippled_ops.pop(key, None)
                 if not self.in_flight:
