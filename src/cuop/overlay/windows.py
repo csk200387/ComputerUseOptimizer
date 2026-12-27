@@ -16,7 +16,7 @@ import ctypes
 import json
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from ctypes import wintypes as wt
 
 from cuop.overlay.macos import (
@@ -42,6 +42,13 @@ from cuop.overlay.macos import (
 Rect = tuple[float, float, float, float]
 H = LINE * 8 + 16
 MAX_MESSAGE = 65536
+WDA_NONE = 0
+WDA_EXCLUDEFROMCAPTURE = 0x11
+
+
+def display_affinity(env: Mapping[str, str] | None = None) -> int:
+    """기본은 화면 캡처 제외(`WDA_EXCLUDEFROMCAPTURE`). `CUOP_OVERLAY_RECORD=1`이면 녹화 허용(`WDA_NONE`)."""
+    return WDA_NONE if sharing_type(env) else WDA_EXCLUDEFROMCAPTURE
 
 
 def badge_position(mx: float, my: float, monitor: Rect, scale: float = 1.0) -> tuple[int, int]:
@@ -135,6 +142,8 @@ def _run(class_name: str) -> None:
                         P, P, P, P)  # fmt: skip
     def_proc = sig(u32, "DefWindowProcW", LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
     set_timer = sig(u32, "SetTimer", ctypes.c_size_t, wt.HWND, ctypes.c_size_t, wt.UINT, P)
+    kill_timer = sig(u32, "KillTimer", wt.BOOL, wt.HWND, ctypes.c_size_t)
+    destroy_window = sig(u32, "DestroyWindow", wt.BOOL, wt.HWND)
     set_pos = sig(u32, "SetWindowPos", wt.BOOL, wt.HWND, wt.HWND, I, I, I, I, wt.UINT)
     show_window = sig(u32, "ShowWindow", wt.BOOL, wt.HWND, I)
     set_affinity = sig(u32, "SetWindowDisplayAffinity", wt.BOOL, wt.HWND, wt.DWORD)
@@ -143,18 +152,24 @@ def _run(class_name: str) -> None:
     monitor_info = sig(u32, "GetMonitorInfoW", wt.BOOL, P, P)
     monitor_dpi = sig(shcore, "GetDpiForMonitor", ctypes.c_long, P, I, P, P)
     get_cursor = sig(u32, "GetCursorPos", wt.BOOL, P)
+    get_metrics = sig(u32, "GetSystemMetrics", I, I)
     get_message = sig(u32, "GetMessageW", I, P, wt.HWND, wt.UINT, wt.UINT)
     dispatch = sig(u32, "DispatchMessageW", LRESULT, P)
+    post_message = sig(u32, "PostMessageW", wt.BOOL, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+    post_quit = sig(u32, "PostQuitMessage", None, I)
     create_dc = sig(g32, "CreateCompatibleDC", wt.HDC, wt.HDC)
     delete_dc = sig(g32, "DeleteDC", wt.BOOL, wt.HDC)
     create_dib = sig(g32, "CreateDIBSection", P, wt.HDC, P, wt.UINT, P, P, wt.DWORD)
     select = sig(g32, "SelectObject", P, wt.HDC, P)
     delete_object = sig(g32, "DeleteObject", wt.BOOL, P)
+    close_handle = sig(k32, "CloseHandle", wt.BOOL, wt.HANDLE)
     module = sig(k32, "GetModuleHandleW", P, wt.LPCWSTR)(None)
 
     sig(u32, "SetProcessDpiAwarenessContext", wt.BOOL, P)(P(-4))  # PER_MONITOR_AWARE_V2
-    sig(k32, "CreateMutexW", P, P, wt.BOOL, wt.LPCWSTR)(None, False, f"Local\\{class_name}")
+    mutex = sig(k32, "CreateMutexW", wt.HANDLE, P, wt.BOOL, wt.LPCWSTR)(None, False, f"Local\\{class_name}")
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS — 동시에 뜬 다른 렌더러가 맡는다
+        if mutex:
+            close_handle(mutex)
         return
 
     G = {
@@ -167,11 +182,13 @@ def _run(class_name: str) -> None:
             "AddPathArc": (P, F, F, F, F, F, F), "ClosePathFigure": (P,), "FillPath": (P, P, P),
             "DrawPath": (P, P, P), "FillEllipse": (P, P, F, F, F, F), "DrawEllipse": (P, P, F, F, F, F),
             "CreateFontFamilyFromName": (wt.LPCWSTR, P, P), "GetGenericFontFamilySansSerif": (P,),
-            "CreateFont": (P, F, I, I, P), "CreateStringFormat": (I, wt.LANGID, P),
+            "DeleteFontFamily": (P,), "CreateFont": (P, F, I, I, P), "DeleteFont": (P,),
+            "CreateStringFormat": (I, wt.LANGID, P), "DeleteStringFormat": (P,),
             "SetStringFormatFlags": (P, I), "SetStringFormatTrimming": (P, I), "SetStringFormatAlign": (P, I),
             "SetStringFormatLineAlign": (P, I), "DrawString": (P, wt.LPCWSTR, I, P, P, P, P),
         }.items()
     }  # fmt: skip
+    gdip_shutdown = sig(gdip, "GdiplusShutdown", None, ctypes.c_size_t)
 
     def gp(name: str, *args) -> None:
         if status := G[name](*args):
@@ -182,7 +199,10 @@ def _run(class_name: str) -> None:
         gp(name, *args, ptr(out))
         return out
 
-    if sig(gdip, "GdiplusStartup", I, P, P, P)(ptr(ctypes.c_size_t()), ptr(STARTUP(1, None, False, False)), None):
+    gdip_token = ctypes.c_size_t()
+    if sig(gdip, "GdiplusStartup", I, P, P, P)(ptr(gdip_token), ptr(STARTUP(1, None, False, False)), None):
+        if mutex:
+            close_handle(mutex)
         raise OSError("GdiplusStartup failed")
     try:
         family = made("CreateFontFamilyFromName", "Malgun Gothic", None)  # 한글 라벨
@@ -240,7 +260,7 @@ def _run(class_name: str) -> None:
             gp("DrawString", self.g, s, -1, fonts[key], ptr(RECTF(*rect)), center if centered else left, brush)
             gp("DeleteBrush", brush)
 
-    affinity = 0 if sharing_type() else 0x11  # WDA_EXCLUDEFROMCAPTURE; 데모 녹화 시 CUOP_OVERLAY_RECORD=1
+    affinity = display_affinity()
 
     class Layer:
         """픽셀별 알파 창 하나."""
@@ -379,12 +399,32 @@ def _run(class_name: str) -> None:
             self.ripple.front()
             self.ripple_start = time.monotonic()
 
-        def _highlight(self, b: dict) -> None:
-            w, h = b.get("width", b.get("w", 0)), b.get("height", b.get("h", 0))
-            s = monitor_at(b["x"] + w / 2, b["y"] + h / 2)[2]
+        def _highlight(self, b: object) -> None:
+            if not isinstance(b, Mapping):
+                return
+            bx, by = b.get("x"), b.get("y")
+            bw, bh = b.get("width", b.get("w", 0)), b.get("height", b.get("h", 0))
+            if (
+                not isinstance(bx, (int, float))
+                or isinstance(bx, bool)
+                or not isinstance(by, (int, float))
+                or isinstance(by, bool)
+                or not isinstance(bw, (int, float))
+                or isinstance(bw, bool)
+                or not isinstance(bh, (int, float))
+                or isinstance(bh, bool)
+            ):
+                return
+            x, y, w, h = float(bx), float(by), float(bw), float(bh)
+            s = monitor_at(x + w / 2, y + h / 2)[2]
             pad = 4 * s
-            screen = tuple(float(u32.GetSystemMetrics(i)) for i in (76, 77, 78, 79))  # 가상 화면
-            rect = clip((b["x"] - pad, b["y"] - pad, w + 2 * pad, h + 2 * pad), screen)  # type: ignore[arg-type]
+            screen: Rect = (
+                float(get_metrics(76)),
+                float(get_metrics(77)),
+                float(get_metrics(78)),
+                float(get_metrics(79)),
+            )  # 가상 화면
+            rect = clip((x - pad, y - pad, w + 2 * pad, h + 2 * pad), screen)
             if rect is None:
                 return
             inner = (2.0, 2.0, max(1.0, rect[2] / s - 4), max(1.0, rect[3] / s - 4))
@@ -395,7 +435,7 @@ def _run(class_name: str) -> None:
         def handle(self, msg: dict) -> None:
             if msg.get("kind") == "quit":
                 self._hide_all()
-                u32.PostQuitMessage(0)
+                post_quit(0)
                 return
             if not self.handle_event(msg, time.monotonic()):
                 return
@@ -440,7 +480,7 @@ def _run(class_name: str) -> None:
                 set_timer(inbox, 1, 1000, None)  # 보이는 게 없으면 유휴 종료만 확인
             if not self.in_flight and now - self.last > IDLE_EXIT:
                 self._hide_all()
-                u32.PostQuitMessage(0)
+                post_quit(0)
 
     hud: HUD | None = None
 
@@ -458,7 +498,7 @@ def _run(class_name: str) -> None:
                 if not isinstance(msg, dict):
                     return 0
                 pending.append(msg)  # 보낸 쪽(명령)이 그리기를 기다리지 않게 받기만 하고 돌아간다
-                u32.PostMessageW(wt.HWND(hwnd), 0x8000, 0, 0)
+                post_message(wt.HWND(hwnd), 0x8000, 0, 0)
                 return 1
             if message == 0x8000:  # WM_APP
                 while pending:
@@ -471,17 +511,33 @@ def _run(class_name: str) -> None:
 
     pending: list[dict] = []
     inbox = None
-    if not sig(u32, "RegisterClassW", wt.ATOM, P)(ptr(WNDCLASS(proc=proc, instance=module, name=class_name))):
-        raise ctypes.WinError(ctypes.get_last_error())
-    hud = HUD()
-    # 받는 창은 마지막에 — 클라이언트는 이 창이 보이면 준비된 것으로 본다
-    inbox = create_window(0, class_name, None, 0, 0, 0, 0, 0, wt.HWND(-3), None, module, None)  # HWND_MESSAGE
-    if not inbox:
-        raise ctypes.WinError(ctypes.get_last_error())
-    set_timer(inbox, 1, 1000, None)
-    message = wt.MSG()
-    while get_message(ptr(message), None, 0, 0) > 0:
-        dispatch(ptr(message))
+    try:
+        if not sig(u32, "RegisterClassW", wt.ATOM, P)(ptr(WNDCLASS(proc=proc, instance=module, name=class_name))):
+            raise ctypes.WinError(ctypes.get_last_error())
+        hud = HUD()
+        # 받는 창은 마지막에 — 클라이언트는 이 창이 보이면 준비된 것으로 본다
+        inbox = create_window(0, class_name, None, 0, 0, 0, 0, 0, wt.HWND(-3), None, module, None)  # HWND_MESSAGE
+        if not inbox:
+            raise ctypes.WinError(ctypes.get_last_error())
+        set_timer(inbox, 1, 1000, None)
+        message = wt.MSG()
+        while get_message(ptr(message), None, 0, 0) > 0:
+            dispatch(ptr(message))
+    finally:
+        if inbox:
+            kill_timer(inbox, 1)
+            destroy_window(inbox)
+        if hud is not None:
+            for layer in (hud.panel, hud.mark, hud.ripple, hud.badge):
+                destroy_window(layer.hwnd)
+        for font in fonts.values():
+            G["DeleteFont"](font)
+        G["DeleteStringFormat"](left)
+        G["DeleteStringFormat"](center)
+        G["DeleteFontFamily"](family)
+        gdip_shutdown(gdip_token)
+        if mutex:
+            close_handle(mutex)
 
 
 def main() -> None:

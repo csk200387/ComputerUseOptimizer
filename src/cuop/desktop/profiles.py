@@ -149,8 +149,10 @@ PPT_SLIDE_HINTS = ("슬라이드", "slide", "folie", "diapositiv", "スライド
 
 
 def _raw_matches(actual: str, want: str) -> bool:
-    """AX raw_role 일치: 정확히 같거나 subrole 접미어(`AXList/AXCollectionList`)까지 허용한다."""
-    return actual == want or actual.startswith(f"{want}/")
+    """raw_role 일치: macOS `AX*`와 Windows UIA 컨트롤 타입(`Edit`, `Button/Toggle` 등) 모두 지원한다."""
+    a = actual.removeprefix("ControlType.")
+    w = want.removeprefix("ControlType.")
+    return a == w or a.startswith(f"{w}/")
 
 
 def _label_text(node: UIElementNode) -> str:
@@ -742,6 +744,414 @@ AMPHETAMINE_PROFILE = AppProfile(
     ),
 )
 
+WIN_EXCEL_PROFILE = AppProfile(
+    bundle_id="excel.exe",
+    name="Microsoft Excel",
+    tree_coverage="partial",
+    landmarks=(
+        Landmark(label="name_box", native_id="NameBox"),
+        Landmark(label="name_box", raw_role="Edit", names=("이름 상자", "name box")),
+        Landmark(label="name_box", role=Role.COMBOBOX, names=("이름 상자", "name box")),
+        Landmark(label="formula_bar", native_id="FormulaBar"),
+        Landmark(label="formula_bar", raw_role="Edit", names=("수식 입력줄", "formula bar")),
+        Landmark(label="formula_bar", role=Role.TEXTBOX, names=("수식 입력줄", "formula bar")),
+        Landmark(label="grid", raw_role="DataGrid", advertise=False),
+        Landmark(label="grid", raw_role="Table", advertise=False),
+        Landmark(
+            label="sheet_tabs",
+            raw_role="Tab",
+            names=("시트", "sheet"),
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="ribbon",
+            raw_role="Tab",
+            names=("리본", "ribbon"),
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="status_summary",
+            role=Role.BUTTON,
+            names=("합계:", "sum:", "평균:", "average:", "개수:", "count:"),
+            advertise=False,
+        ),
+        Landmark(
+            label="status_summary",
+            raw_role="Text",
+            names=("합계:", "sum:", "평균:", "average:", "개수:", "count:"),
+            advertise=False,
+        ),
+    ),
+    guide=(
+        "- Large Excel grids can be virtualized in UIA (formula_bar shows the active cell's raw text/formula).\n"
+        "- Batch edits in ONE desktop_run: focus-window → jump via name_box (click headed, type cell address, "
+        "press return) → edit cell (headed type + press return; ribbon buttons work headless) → verify evaluated "
+        "formula values with ONE screenshot at the end if not shown in the tree."
+    ),
+    guide_full=(
+        "- Large Excel grids can be virtualized in UIA (formula_bar shows the active cell's raw text/formula).\n"
+        "- Sequence: focus_window → click name_box (headed), type cell address (headed), press return (headed) → "
+        "type cell value (headed), press return (headed); ribbon buttons work headless → verify evaluated formula "
+        "results with ONE screenshot if needed."
+    ),
+)
+
+WIN_POWERPOINT_PROFILE = AppProfile(
+    bundle_id="powerpnt.exe",
+    name="Microsoft PowerPoint",
+    tree_coverage="partial",
+    landmarks=(
+        Landmark(
+            label="slide_editor",
+            raw_role="Pane",
+            names=PPT_SLIDE_HINTS,
+            exclude_names=PPT_OTHER_PANES,
+        ),
+        Landmark(
+            label="slide_editor",
+            raw_role="Document",
+            names=PPT_SLIDE_HINTS,
+            exclude_names=PPT_OTHER_PANES,
+        ),
+        Landmark(label="new_slide", raw_role="SplitButton", names=("새 슬라이드", "new slide")),
+        Landmark(label="new_slide", role=Role.MENUBUTTON, names=("새 슬라이드", "new slide")),
+        Landmark(label="new_slide", role=Role.BUTTON, names=("새 슬라이드", "new slide")),
+        Landmark(
+            label="thumbnails",
+            raw_role="List",
+            names=("축소판", "thumbnail", "슬라이드", "slide"),
+            exclude_names=PPT_OTHER_PANES,
+            pin_children=True,
+            child_raw_role="ListItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="thumbnails",
+            raw_role="Pane",
+            names=("축소판", "thumbnail"),
+            exclude_names=PPT_OTHER_PANES,
+            pin_children=True,
+            child_raw_role="ListItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="thumbnails",
+            raw_role="Tab",
+            names=("축소판", "thumbnail", "슬라이드", "slide"),
+            exclude_names=PPT_OTHER_PANES,
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="ribbon",
+            raw_role="Tab",
+            names=("리본", "ribbon"),
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+    ),
+    guide=(
+        "- Slide canvas shapes may be partially exposed in UIA; thumbnails reflect committed slide titles.\n"
+        "- Batch slide edits in ONE desktop_run: click new_slide (headless, or press ctrl+m headed) + wait ms=300 → "
+        "focus-window → focus slide_editor → press tab to select placeholder → headed type → press escape twice "
+        "(commits text so thumbnails update)."
+    ),
+    guide_full=(
+        "- Slide canvas shapes may be partially exposed in UIA; thumbnails reflect committed slide titles.\n"
+        "- Sequence: click new_slide (headless, or ctrl+m headed) → focus_window → focus slide_editor → "
+        "press tab to pick placeholder → headed type → press escape twice to commit text."
+    ),
+)
+
+WIN_WORD_PROFILE = AppProfile(
+    bundle_id="winword.exe",
+    name="Microsoft Word",
+    tree_coverage="partial",
+    landmarks=(
+        Landmark(
+            label="document",
+            raw_role="Document",
+            names=("페이지", "page", "문서", "document", "콘텐츠", "content"),
+            exclude_names=("탐색", "navigation", "찾기", "find"),
+        ),
+        Landmark(label="document", raw_role="Document"),
+        Landmark(
+            label="document",
+            raw_role="Edit",
+            names=("페이지", "page", "문서", "document", "콘텐츠", "content"),
+            exclude_names=("탐색", "navigation", "찾기", "find"),
+        ),
+        Landmark(
+            label="ribbon",
+            raw_role="Tab",
+            names=("리본", "ribbon"),
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(label="status_bar", raw_role="StatusBar", advertise=False),
+    ),
+    guide=(
+        "- Edit Word body text with headed=true (`type`, `press ctrl+a`, `press ctrl+b`, `press ctrl+s`); "
+        "ribbon buttons work headless."
+    ),
+    guide_full=(
+        "- Edit Word body text with headed=true (`type`, `press ctrl+a`, `press ctrl+b`, `press ctrl+s`); "
+        "ribbon buttons work headless."
+    ),
+)
+
+WIN_NOTEPAD_PROFILE = AppProfile(
+    bundle_id="notepad.exe",
+    name="Notepad",
+    tree_coverage="full",
+    landmarks=(
+        Landmark(label="editor", raw_role="Document", names=("텍스트 편집기", "text editor")),
+        Landmark(label="editor", raw_role="Edit", names=("텍스트 편집기", "text editor")),
+        Landmark(label="editor", native_id="15", raw_role="Edit"),
+        Landmark(label="editor", raw_role="Document"),
+        Landmark(label="editor", raw_role="Edit", exclude_names=("찾기", "find", "바꾸기", "replace")),
+        Landmark(
+            label="menu_bar",
+            raw_role="MenuBar",
+            pin_children=True,
+            child_raw_role="MenuItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="tabs",
+            native_id="Tabs",
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="tabs",
+            raw_role="Tab",
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+    ),
+    guide=(
+        "- Replace the full document headless with `set-value` on `editor`, or insert/append with `type` "
+        "(`headed=true`, Unicode IME-safe for Korean).\n"
+        "- Save via `press ctrl+s` (headed): in the Save dialog use `press alt+n`, `type` full path, `press return`."
+    ),
+    guide_full=(
+        "- Replace the full document headless with `set_value` on `editor`, or insert/append with `type` "
+        "(`headed=true`, Unicode IME-safe for Korean).\n"
+        "- Save via `press ctrl+s` (headed): in the Save dialog use `press alt+n`, `type` full path, `press return`."
+    ),
+)
+
+WIN_CALCULATOR_PROFILE = AppProfile(
+    bundle_id="calculatorapp.exe",
+    name="Calculator",
+    tree_coverage="full",
+    landmarks=(
+        Landmark(label="display", native_id="CalculatorResults"),
+        Landmark(label="display", raw_role="Text", names=("표시", "display")),
+        Landmark(label="expression", native_id="CalculatorExpression", advertise=False),
+        Landmark(label="expression", raw_role="Text", names=("식", "expression"), advertise=False),
+        Landmark(label="equals", native_id="equalButton"),
+        Landmark(label="equals", raw_role="Button", names=("같음", "equals")),
+        Landmark(label="clear", native_id="clearButton"),
+        Landmark(label="clear", native_id="clearEntryButton"),
+        Landmark(label="clear", raw_role="Button", names=("지우기", "clear")),
+        Landmark(
+            label="number_pad",
+            native_id="NumberPad",
+            pin_children=True,
+            child_raw_role="Button",
+            max_children=10,
+            advertise=False,
+        ),
+        Landmark(
+            label="operators",
+            native_id="StandardOperators",
+            pin_children=True,
+            child_raw_role="Button",
+            max_children=6,
+            advertise=False,
+        ),
+    ),
+    guide=(
+        "- All keypad buttons work headless via UIA InvokePattern; batch the whole calculation in ONE desktop_run "
+        "and read `display` from the returned diff (omit `-i` so static result text stays visible)."
+    ),
+    guide_full=(
+        "- All keypad buttons work headless via UIA InvokePattern; click digits/operators/equals and read `display` "
+        "from the diff (omit `-i` so static result text stays visible)."
+    ),
+)
+
+WIN_EXPLORER_PROFILE = AppProfile(
+    bundle_id="explorer.exe",
+    name="File Explorer",
+    tree_coverage="full",
+    landmarks=(
+        Landmark(label="address_bar", native_id="PART_AutoSuggestBox", exclude_names=("검색", "search")),
+        Landmark(label="address_bar", raw_role="Edit", names=("주소", "address"), exclude_names=("검색", "search")),
+        Landmark(label="address_bar", raw_role="ToolBar", names=("주소", "address"), exclude_names=("검색", "search")),
+        Landmark(label="search_box", raw_role="Edit", names=("검색", "search")),
+        Landmark(
+            label="nav_tree",
+            raw_role="Tree",
+            names=("탐색 창", "navigation pane", "트리 보기", "tree view"),
+            pin_children=True,
+            child_raw_role="TreeItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="nav_tree",
+            raw_role="Tree",
+            pin_children=True,
+            child_raw_role="TreeItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="file_list",
+            native_id="listview",
+            pin_children=True,
+            child_raw_role="ListItem",
+            max_children=8,
+            advertise=False,
+        ),
+        Landmark(
+            label="file_list",
+            raw_role="List",
+            names=("항목 보기", "items view"),
+            pin_children=True,
+            child_raw_role="ListItem",
+            max_children=8,
+            advertise=False,
+        ),
+        Landmark(
+            label="tabs",
+            raw_role="Tab",
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+    ),
+    guide=(
+        "- Jump to any folder in ONE desktop_run (headed): `press alt+d` (or `ctrl+l`) → `type` folder path → "
+        "`press return`. `explorer.exe` also hosts `--surface dock` (taskbar) and `--surface menu-bar-extras` (tray)."
+    ),
+    guide_full=(
+        "- Jump to any folder with headed `press alt+d` (or `ctrl+l`), `type` path, `press return`. "
+        "`explorer.exe` also hosts `--surface dock` (taskbar) and `--surface menu-bar-extras` (system tray)."
+    ),
+)
+
+_WIN_BROWSER_LANDMARKS: tuple[Landmark, ...] = (
+    Landmark(
+        label="address_bar",
+        raw_role="Edit",
+        names=("주소 및 검색 창", "address and search bar", "주소 표시줄", "address bar"),
+    ),
+    Landmark(label="address_bar", role=Role.TEXTBOX, names=("주소", "address")),
+    Landmark(
+        label="tabs",
+        raw_role="Tab",
+        pin_children=True,
+        child_raw_role="TabItem",
+        max_children=6,
+        advertise=False,
+    ),
+    Landmark(label="document", raw_role="Document", advertise=False),
+)
+
+_WIN_BROWSER_GUIDE = (
+    "- Chromium UIA activates automatically on the first snapshot; if the web Document is thin on a cold tab, "
+    "wait briefly and snapshot again.\n"
+    "- Navigate directly via headed `press ctrl+l`, `type` URL, `press return`; drill into page content with `--root`."
+)
+
+WIN_EDGE_PROFILE = AppProfile(
+    bundle_id="msedge.exe",
+    name="Microsoft Edge",
+    tree_coverage="full",
+    landmarks=_WIN_BROWSER_LANDMARKS,
+    guide=_WIN_BROWSER_GUIDE,
+    guide_full=_WIN_BROWSER_GUIDE,
+)
+
+WIN_CHROME_PROFILE = AppProfile(
+    bundle_id="chrome.exe",
+    name="Google Chrome",
+    tree_coverage="full",
+    landmarks=_WIN_BROWSER_LANDMARKS,
+    guide=_WIN_BROWSER_GUIDE,
+    guide_full=_WIN_BROWSER_GUIDE,
+)
+
+WIN_VSCODE_PROFILE = AppProfile(
+    bundle_id="code.exe",
+    name="Visual Studio Code",
+    tree_coverage="partial",
+    landmarks=(
+        Landmark(
+            label="editor",
+            raw_role="Edit",
+            names=("편집기", "editor"),
+            exclude_names=("찾기", "find", "바꾸기", "replace", "터미널", "terminal"),
+        ),
+        Landmark(
+            label="editor",
+            raw_role="Document",
+            names=("편집기", "editor"),
+            exclude_names=("터미널", "terminal"),
+        ),
+        Landmark(
+            label="explorer_tree",
+            raw_role="Tree",
+            names=("탐색기", "files explorer", "explorer"),
+            pin_children=True,
+            child_raw_role="TreeItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(
+            label="tabs",
+            raw_role="Tab",
+            pin_children=True,
+            child_raw_role="TabItem",
+            max_children=6,
+            advertise=False,
+        ),
+        Landmark(label="status_bar", raw_role="StatusBar", advertise=False),
+    ),
+    guide=(
+        "- Use `press ctrl+shift+p` (Command Palette), `press ctrl+p` (Quick Open), and `press ctrl+s` (Save) headed.\n"
+        "- Monaco editor input works best with `headed=true`."
+    ),
+    guide_full=(
+        "- Use `press ctrl+shift+p` (Command Palette), `press ctrl+p` (Quick Open), and `press ctrl+s` (Save) headed.\n"
+        "- Monaco editor input works best with `headed=true`."
+    ),
+)
+
 PROFILES: dict[str, AppProfile] = {
     p.bundle_id: p
     for p in (
@@ -753,9 +1163,25 @@ PROFILES: dict[str, AppProfile] = {
         GRAPHER_PROFILE,
         MOONLIGHT_PROFILE,
         AMPHETAMINE_PROFILE,
+        WIN_EXCEL_PROFILE,
+        WIN_POWERPOINT_PROFILE,
+        WIN_WORD_PROFILE,
+        WIN_NOTEPAD_PROFILE,
+        WIN_CALCULATOR_PROFILE,
+        WIN_EXPLORER_PROFILE,
+        WIN_EDGE_PROFILE,
+        WIN_CHROME_PROFILE,
+        WIN_VSCODE_PROFILE,
     )
 }
 
 
 def for_bundle(bundle_id: str | None) -> AppProfile | None:
-    return PROFILES.get(bundle_id) if bundle_id else None
+    if not bundle_id:
+        return None
+    if (prof := PROFILES.get(bundle_id)) is not None:
+        return prof
+    low = bundle_id.strip().lower()
+    if low.endswith(".exe"):
+        return PROFILES.get(low)
+    return None
