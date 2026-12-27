@@ -244,6 +244,53 @@ def test_find_codex_cu_binary_discovery(tmp_path: Path, monkeypatch: pytest.Monk
     assert wsb.find_codex_cu_binary(search_roots=[tmp_path / "appx"]) == fake_bin.resolve()
     assert wsb.find_codex_cu_binary(search_roots=[tmp_path / "empty"]) is None
 
+    # Full Codex Desktop cua_repl layout discovery
+    cua_bin = tmp_path / "appx2" / "app" / "resources" / "cua_node" / "bin"
+    node_exe = cua_bin / "node.exe"
+    nr_exe = cua_bin / "node_repl.exe"
+    cua_mjs = cua_bin / "node_modules" / "@oai" / "cua-repl" / "bin" / "cua-repl.mjs"
+    sky_exe = cua_bin / "node_modules" / "@oai" / "sky" / "bin" / "windows" / "codex-computer-use.exe"
+    for f in (node_exe, nr_exe, cua_mjs, sky_exe):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"ok")
+    rt = wsb.find_codex_cu_runtime(search_roots=[tmp_path / "appx2"])
+    assert rt is not None
+    assert rt.node_exe == node_exe.resolve()
+    assert rt.cua_repl_mjs == cua_mjs.resolve()
+    assert rt.node_repl_exe == nr_exe.resolve()
+    assert rt.codex_cu_bin == sky_exe.resolve()
+
+    cmd_cua_repl = wsb.build_codex_app_server_command(
+        "codex_cu",
+        "run99999",
+        (tmp_path / "cuop-home").resolve(),
+        wsb.SCENARIOS["s3"],
+        codex_bin="codex.exe",
+        codex_cu_runtime=rt,
+    )
+    joined_repl = " ".join(cmd_cua_repl)
+    assert "mcp_servers.cua_repl.command=" in joined_repl
+    assert "CODEX_CLI_PATH" not in joined_repl  # custom launcher avoids sandbox-managed execution
+    assert "CUA_REPL_ENABLED_SURFACES=" in joined_repl and "computer" in joined_repl
+    assert "CUA_REPL_NODE_REPL_PATH=" in joined_repl
+    launcher = (tmp_path / "cuop-home" / "cua-launcher.mjs").read_text(encoding="utf-8")
+    assert "--disable-sandbox" in launcher
+    assert "create_launch_environment" in launcher
+    assert "environment.js" in launcher
+    # Windows UWP AUMID consent (Calculator) is accepted for S4 only
+    s4 = wsb.SCENARIOS["s4"]
+    calc_params = {
+        "serverName": "cua_repl",
+        "message": "Allow Codex to use Calculator?",
+        "mode": "form",
+        "requestedSchema": {"type": "object", "properties": {}},
+        "threadId": "t1",
+        "turnId": "u1",
+        "_meta": {"tool_params": {"app": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"}},
+    }
+    assert wsb.consent_for(s4, calc_params, "t1", "u1") == {"action": "accept", "content": {}}
+    assert wsb.consent_for(wsb.SCENARIOS["s3"], calc_params, "t1", "u1") == {"action": "decline"}
+
 
 def test_build_codex_app_server_commands_cuop_and_codex_cu(tmp_path: Path) -> None:
     home = (tmp_path / "cuop-home").resolve()
@@ -308,6 +355,19 @@ def test_consent_for_allows_only_scenario_apps() -> None:
         "action": "accept",
         "content": {},
     }
+    # Official Windows cua_repl elicitation format with _meta.tool_params.app
+    cua_repl_ok = {
+        **base_params,
+        "serverName": "cua_repl",
+        "message": "Allow Codex to use Google Chrome for Testing?",
+        "_meta": {"tool_params": {"app": "chrome.exe"}},
+    }
+    assert wsb.consent_for(s3, cua_repl_ok, "t1", "u1") == {"action": "accept", "content": {}}
+    cua_repl_bad = {
+        **cua_repl_ok,
+        "_meta": {"tool_params": {"app": "explorer.exe"}},
+    }
+    assert wsb.consent_for(s3, cua_repl_bad, "t1", "u1") == {"action": "decline"}
     assert wsb.consent_for(s3, {**base_params, "message": "Allow ChatGPT to use PowerShell?"}, "t1", "u1") == {
         "action": "decline"
     }

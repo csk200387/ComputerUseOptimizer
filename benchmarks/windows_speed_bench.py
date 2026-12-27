@@ -285,6 +285,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
             "calculator",
             "windows calculator",
             "계산기",
+            "microsoft.windowscalculator",
             "calculatorapp",
             "calculatorapp.exe",
             "calc",
@@ -395,6 +396,17 @@ def _query_openai_appx_install_locations() -> list[Path]:
     return out
 
 
+@dataclass(frozen=True)
+class CodexCuRuntime:
+    """Resolved Windows Codex Desktop native Computer Use (`cua_repl` + `@oai/sky`) runtime."""
+
+    node_exe: Path
+    cua_repl_mjs: Path
+    node_repl_exe: Path
+    node_modules_dir: Path
+    codex_cu_bin: Path
+
+
 def find_codex_cu_binary(
     explicit: Path | str | None = None,
     *,
@@ -444,6 +456,32 @@ def find_codex_cu_binary(
                             return hit.resolve()
                 except OSError:
                     continue
+    return None
+
+
+def find_codex_cu_runtime(
+    explicit: Path | str | None = None,
+    *,
+    home_dir: Path | None = None,
+    search_roots: Sequence[Path] | None = None,
+) -> CodexCuRuntime | None:
+    """Locate Codex Desktop's official Windows `cua_repl` runtime (`node.exe` + `cua-repl.mjs` + `node_repl.exe`)."""
+    cu_bin = find_codex_cu_binary(explicit, home_dir=home_dir, search_roots=search_roots)
+    if cu_bin is None:
+        return None
+    for anc in cu_bin.parents:
+        node_exe = anc / "node.exe"
+        node_repl_exe = anc / "node_repl.exe"
+        node_modules = anc / "node_modules"
+        cua_repl_mjs = node_modules / "@oai" / "cua-repl" / "bin" / "cua-repl.mjs"
+        if node_exe.is_file() and node_repl_exe.is_file() and cua_repl_mjs.is_file():
+            return CodexCuRuntime(
+                node_exe=node_exe.resolve(),
+                cua_repl_mjs=cua_repl_mjs.resolve(),
+                node_repl_exe=node_repl_exe.resolve(),
+                node_modules_dir=node_modules.resolve(),
+                codex_cu_bin=cu_bin.resolve(),
+            )
     return None
 
 
@@ -1456,6 +1494,30 @@ def build_cuop_mcp_env(
     }
 
 
+def write_cua_launcher(rt: CodexCuRuntime, dest: Path) -> Path:
+    """Write a tiny Node launcher that starts Codex Desktop's `node_repl.exe --disable-sandbox` with the official
+    `cua-repl` launch environment (trusted `sky` service, banner, tool overrides).
+
+    The stock `cua-repl.mjs` spawns `node_repl.exe` without arguments, which forces "managed execution" through a
+    Codex sandbox helper (`CODEX_CLI_PATH`) that cannot be started from a headless benchmark harness.
+    """
+    pkg_url = (rt.node_modules_dir / "@oai" / "cua-repl").as_uri()
+    script = (
+        'import { spawn } from "node:child_process";\n'
+        f'import {{ create_launch_environment }} from "{pkg_url}/dist/lib/js/oai_js_cua_repl/src/environment.js";\n'
+        "const env = create_launch_environment({\n"
+        "  env: process.env,\n"
+        f'  instructions_directory: new URL("{pkg_url}/instructions/"),\n'
+        "  platform: process.platform,\n"
+        "});\n"
+        'const child = spawn(process.env.CUA_REPL_NODE_REPL_PATH, ["--disable-sandbox"], { env, stdio: "inherit" });\n'
+        'child.on("close", (code) => process.exit(code ?? 1));\n'
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(script, encoding="utf-8")
+    return dest
+
+
 def build_codex_app_server_command(
     harness: str,
     run_id: str,
@@ -1467,6 +1529,7 @@ def build_codex_app_server_command(
     codex_bin: str | None = None,
     uv_bin: str | None = None,
     codex_cu_bin: Path | None = None,
+    codex_cu_runtime: CodexCuRuntime | None = None,
     project_root: Path = ROOT,
     overlay: bool = False,
     disable_mcp_servers: Sequence[str] = (),
@@ -1493,19 +1556,46 @@ def build_codex_app_server_command(
         cmd.extend(["-c", f"mcp_servers.{other}.enabled=false"])
 
     if harness == "codex_cu":
-        if codex_cu_bin is None:
+        rt = codex_cu_runtime
+        if rt is None and codex_cu_bin is not None:
+            rt = find_codex_cu_runtime(explicit=codex_cu_bin)
+        if rt is not None:
+            server_name = "cua_repl"
+            launcher = write_cua_launcher(rt, cuop_home / "cua-launcher.mjs")
+            server_cfg: dict[str, Any] = {
+                "command": str(rt.node_exe),
+                "args": [str(launcher)],
+                "cwd": str(rt.node_exe.parent),
+                "enabled": True,
+                "enabled_tools": ["js", "js_reset", "turn_ended"],
+                "env": {
+                    "CUA_REPL_ENABLED_SURFACES": "computer",
+                    "CUA_REPL_NODE_REPL_PATH": str(rt.node_repl_exe),
+                    "NODE_REPL_NODE_MODULE_DIRS": str(rt.node_modules_dir),
+                    "NODE_REPL_TRUSTED_CODE_PATHS": str(rt.node_modules_dir),
+                },
+                "env_vars": ["PATH", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "SystemRoot"],
+                "default_tools_approval_mode": "approve",
+                "startup_timeout_sec": 120,
+                "tool_timeout_sec": 180,
+            }
+        elif codex_cu_bin is not None:
+            server_name = "computer-use"
+            server_cfg = {
+                "command": str(codex_cu_bin),
+                "args": list(cu_args),
+                "cwd": str(codex_cu_bin.parent),
+                "enabled": True,
+                "default_tools_approval_mode": "approve",
+                "startup_timeout_sec": 60,
+                "tool_timeout_sec": 180,
+            }
+        else:
             raise FileNotFoundError(
                 "Codex native Computer Use binary (codex-computer-use.exe) not found. "
                 "Install OpenAI ChatGPT/Codex Desktop (winget install --id 9PLM9XGG6VKS -s msstore), "
                 "enable Settings -> Computer use -> Control, or pass --codex-cu-bin <path>."
             )
-        server_name = "computer-use"
-        server_cfg: dict[str, Any] = {
-            "command": str(codex_cu_bin),
-            "args": list(cu_args),
-            "cwd": str(codex_cu_bin.parent),
-            "enabled": True,
-        }
     else:
         server_name = "cuop"
         mcp_env = build_cuop_mcp_env(
@@ -1530,13 +1620,11 @@ def build_codex_app_server_command(
             ],
             "env": mcp_env,
             "enabled": True,
+            "default_tools_approval_mode": "approve",
+            "startup_timeout_sec": 60,
+            "tool_timeout_sec": 180,
         }
 
-    server_cfg |= {
-        "default_tools_approval_mode": "approve",
-        "startup_timeout_sec": 60,
-        "tool_timeout_sec": 180,
-    }
     for k, v in server_cfg.items():
         cmd.extend(["-c", f"mcp_servers.{server_name}.{k}={toml_literal(v)}"])
     return cmd
@@ -1552,11 +1640,33 @@ def consent_for(
     msg = str(params.get("message") or "")
     m = re.fullmatch(r"Allow (?:ChatGPT|Codex) to use (.+)\?", msg)
     form = params.get("mode") == "form" and params.get("requestedSchema") == {"type": "object", "properties": {}}
-    allowed = {x.lower() for x in (*spec.cu_names, *spec.cu_apps)}
+    allowed = {x.lower() for x in (*spec.cu_names, *spec.cu_apps, *spec.allow_apps)}
+    allowed_no_ext = {x.removesuffix(".exe") for x in allowed}
+
+    def _app_ok(raw: str) -> bool:
+        norm = Path(raw.strip().rstrip("\\/")).name.lower()
+        uwp = norm.split("!")[0].split("_")[0]  # AUMID e.g. microsoft.windowscalculator_8wekyb3d8bbwe!app
+        return (
+            norm in allowed
+            or norm.removesuffix(".exe") in allowed_no_ext
+            or uwp in allowed
+            or uwp.removesuffix(".exe") in allowed_no_ext
+        )
+
+    raw_meta = params.get("_meta")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    raw_tp = meta.get("tool_params")
+    tool_params: dict[str, Any] = raw_tp if isinstance(raw_tp, dict) else {}
+    meta_app = str(tool_params.get("app") or "").strip()
+
+    server_ok = params.get("serverName") in ("computer-use", "cua_repl")
+    msg_ok = m is not None and _app_ok(m.group(1))
+    meta_ok = (not meta_app) or _app_ok(meta_app)
+
     if (
-        params.get("serverName") != "computer-use"
-        or m is None
-        or m.group(1).strip().lower() not in allowed
+        not server_ok
+        or not msg_ok
+        or not meta_ok
         or not form
         or thread_id is None
         or turn_id is None
@@ -1655,12 +1765,12 @@ def summarize_events(
     kinds = Counter(str(i.get("type") or "") for i in items)
     mcp = [i for i in items if i.get("type") == "mcp_tool_call"]
     tools = Counter(f"{i.get('server')}.{i.get('tool')}" for i in mcp)
-    want_server = "computer-use" if harness == "codex_cu" else "cuop"
+    want_servers = {"computer-use", "cua_repl"} if harness == "codex_cu" else {"cuop"}
 
     violations: list[str] = [
         f"{k}x{n}" for k, n in kinds.items() if k in ("command_execution", "file_change", "web_search")
     ]
-    violations += sorted({f"server:{i.get('server')}" for i in mcp if i.get("server") != want_server})
+    violations += sorted({f"server:{i.get('server')}" for i in mcp if i.get("server") not in want_servers})
     violations += [f"request:{e.get('method')}" for e in events if e.get("type") == "server_request"]
 
     if harness == "cuop":
@@ -2059,6 +2169,7 @@ def run_one(
     model: str = DEFAULT_MODEL,
     effort: str = DEFAULT_EFFORT,
     codex_cu_bin: Path | None = None,
+    codex_cu_runtime: CodexCuRuntime | None = None,
     timeout_s: int | None = None,
     overlay: bool = False,
 ) -> tuple[dict[str, Any], RateLimitInfo]:
@@ -2278,6 +2389,7 @@ def run_one(
                     effort=effort,
                     step_log=out_dir / f"steps-{harness}.jsonl",
                     codex_cu_bin=codex_cu_bin,
+                    codex_cu_runtime=codex_cu_runtime,
                     overlay=overlay,
                 )
             except (Exception, SystemExit) as exc:
@@ -2630,8 +2742,10 @@ def run_batch(args: argparse.Namespace) -> int:
     limit_log = out_dir / "limit_events.jsonl"
 
     codex_cu_bin: Path | None = None
+    codex_cu_runtime: CodexCuRuntime | None = None
     if "codex_cu" in args.harness_list:
-        codex_cu_bin = find_codex_cu_binary(args.codex_cu_bin)
+        codex_cu_runtime = find_codex_cu_runtime(args.codex_cu_bin)
+        codex_cu_bin = codex_cu_runtime.codex_cu_bin if codex_cu_runtime else find_codex_cu_binary(args.codex_cu_bin)
         if codex_cu_bin is None:
             print(
                 "[ERROR] codex-computer-use.exe not found for harness 'codex_cu'. "
@@ -2717,6 +2831,7 @@ def run_batch(args: argparse.Namespace) -> int:
                 model=args.model,
                 effort=args.effort,
                 codex_cu_bin=codex_cu_bin,
+                codex_cu_runtime=codex_cu_runtime,
                 timeout_s=args.timeout,
                 overlay=args.overlay,
             )
