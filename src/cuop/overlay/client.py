@@ -119,6 +119,8 @@ def _spawn_windows(argv: list[str], out: IO[bytes]) -> None:
 
 def _windows_inbox() -> int:
     """렌더러의 메시지 전용 창 핸들. 없으면 0."""
+    if sys.platform != "win32":
+        return 0
     import ctypes
 
     find: Any = ctypes.WinDLL("user32").FindWindowExW
@@ -128,6 +130,8 @@ def _windows_inbox() -> int:
 
 
 def _send_windows(payload: bytes) -> bool:
+    if sys.platform != "win32":
+        return False
     import ctypes
 
     class CopyData(ctypes.Structure):
