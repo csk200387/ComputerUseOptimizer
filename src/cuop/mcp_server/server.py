@@ -3,6 +3,7 @@
 import argparse
 import functools
 import os
+import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -264,7 +265,8 @@ def build_server(
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="cuop-mcp", description="CUOP MCP 서버 (stdio)")
-    p.add_argument("--platform", choices=get_args(Platform), default="macos")
+    p.add_argument("--platform", choices=get_args(Platform),
+                   default="windows" if sys.platform == "win32" else "macos")  # fmt: skip
     p.add_argument("--mode", choices=get_args(Mode), default="full")
     p.add_argument(
         "--browser",

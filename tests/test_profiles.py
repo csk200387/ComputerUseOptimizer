@@ -1446,9 +1446,9 @@ async def test_mcp_full_toolset_omits_desktop_run_and_json_mode_keeps_static_off
     assert srv_core_text.instructions == mcp.INSTRUCTIONS
     assert srv_core_json.instructions == mcp.INSTRUCTIONS_CORE_JSON
     assert srv_full_json.instructions == mcp.INSTRUCTIONS_FULL
-    assert srv_core_json.instructions is not None and "Excel's cell grid" in srv_core_json.instructions
-    assert srv_full_json.instructions is not None and "Excel's cell grid" in srv_full_json.instructions
-    assert "desktop_run" not in srv_full_json.instructions
+    mac_full, _, mac_core_json = mcp._instructions("darwin")  # pyright: ignore[reportPrivateUsage]  # Office 안내는 macOS 실측
+    assert "Excel's cell grid" in mac_core_json and "Excel's cell grid" in mac_full
+    assert srv_full_json.instructions is not None and "desktop_run" not in srv_full_json.instructions
 
     async with Client(srv_full_text) as c_full:
         for app_name, header_prefix in (

@@ -1,13 +1,16 @@
 ---
 name: cuop
 description: >
-  Operate macOS desktop apps through the accessibility tree with the cuop CLI or its MCP server (desktop_* tools).
+  Operate macOS and Windows desktop apps through the accessibility tree with the cuop CLI or its MCP server (desktop_* tools).
   Use when an agent must see or act on a desktop GUI: click, type, select, toggle, scroll, drag, press shortcuts,
   manage apps and windows, read the clipboard. Cheaper than screenshots: observe as compact text, act on refs,
   read the diff the action returns. Command set and JSON envelope follow agent-desktop 2.6.
 ---
 
 # cuop
+
+Examples below use macOS apps and shortcuts. On Windows use `ctrl` where they say `cmd`, and read
+`cuop skills get windows` for keys, surfaces, file dialogs and app names.
 
 cuop reads a desktop app's accessibility tree and lets you act on its elements by ref. Every CLI command prints one JSON
 envelope: `{"version":"2.6","ok":true,"command":"…","data":{…}}` or `{…,"ok":false,"error":{"code","message","disposition"}}`.
