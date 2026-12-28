@@ -11,17 +11,17 @@
 | **탐색된 전체 앱 (분모)** | **207개** (`Get-StartApps` + `.lnk` 중복 제거) | 112개 (`/Applications` 등) |
 | **안전 제외 (Skip-list)** | **135개** (제거기·쉘·호스트·UAC/관리도구·게임 등) | 9개 (`LSBackgroundOnly`·설치기 등) |
 | **측정 대상 GUI 앱** | **72개** | 103개 |
-| **엄격 기준 쓸 만함 (`strict usable`)** | **55 / 72 (76.4%)** *(전체 대비 26.6%)* | **95 / 103 (92.2%)** |
-| **느슨한 기준 쓸 만함 (`loose usable`)** | **55 / 72 (76.4%)** | 95 / 103 (92.2%) |
-| **실제 창이 열린 앱 기준 (`running_no_visible_window` 3종 제외)** | **55 / 69 (79.7%)** | — |
-| **UIA 트리 노출 기준 (1x DPI 소형 창 토큰 예외 포함)** | **57 / 72 (79.2%)** *(창 열린 앱 57/69 = **82.6%**)* | — |
-| **스냅샷 지연 (p50 / p95 / 평균)** | **`86.9 ms` / `472.9 ms` / `152.2 ms`** | — |
-| **CUOP 텍스트 토큰 (usable p50 / p95 / 평균)** | **`309.0` / `725.6` / `373.8` tok** | — |
-| **스크린샷 대비 토큰 비율 (중앙값 / 평균)** | **`0.364x` (−63.6%) / `0.374x` (−62.6%)** *(평균 `1,145.1` tok 대비)* | — |
-| **이름 있는 조작 가능 요소 비율 (usable 평균)** | **`91.4%`** (관찰 노드 총 `5,757`, ref 총 `3,760`) | — |
+| **엄격 기준 쓸 만함 (`strict usable`)** | **56 / 72 (77.8%)** *(전체 대비 27.1%)* | **95 / 103 (92.2%)** |
+| **느슨한 기준 쓸 만함 (`loose usable`)** | **56 / 72 (77.8%)** | 95 / 103 (92.2%) |
+| **실제 창이 열린 앱 기준 (`running_no_visible_window` 2종 제외)** | **56 / 70 (80.0%)** | — |
+| **UIA 트리 노출 기준 (1x DPI 소형 창 토큰 예외 포함)** | **58 / 72 (80.6%)** *(창 열린 앱 58/70 = **82.9%**)* | — |
+| **스냅샷 지연 (p50 / p95 / 평균)** | **`91.9 ms` / `471.1 ms` / `153.2 ms`** | — |
+| **CUOP 텍스트 토큰 (usable p50 / p95 / 평균)** | **`303.5` / `725.5` / `371.8` tok** | — |
+| **스크린샷 대비 토큰 비율 (중앙값 / 평균)** | **`0.370x` (−63.0%) / `0.381x` (−61.9%)** *(평균 `1,130.9` tok 대비)* | — |
+| **이름 있는 조작 가능 요소 비율 (usable 평균)** | **`91.3%`** (관찰 노드 총 `5,778`, ref 총 `3,781`) | — |
 
 - **오피스 생태계 100% (`16/16`)**: Microsoft Office 11종(Word · Excel · PowerPoint · Access · OneNote · Outlook classic · Spreadsheet Compare 등)과 **한컴오피스 2024 5종(한글 · 한셀 · 한쇼 · 한워드 · 한PDF)** 전수 `usable`.
-- **무결성 · 안전성 검증**: 전수 프로브(72개 앱) 완료 후 잔류 실행 창 **0건**(`Paseo` 호스트 창만 유지), `GetCursorInfo` 시스템 커서 정상(`flags=1`), 실행 중이던 사용자 앱(카카오톡 · NVIDIA App · WD Discovery) 무손상 읽기 전용 유지.
+- **무결성 · 안전성 검증**: 전수 프로브(72개 앱) 완료 후 잔류 실행 창 **0건**(`Paseo` 호스트 창만 유지), `GetCursorInfo` 시스템 커서 정상(`flags=1`), 실행 중이던 사용자 앱(NVIDIA App · WD Discovery) 무손상 읽기 전용 유지. *(카카오톡 · 팟플레이어는 사용자 명시 승인 하에 종료·재시작 후 읽기 전용 `snapshot`으로 재측정했으며 개인 텍스트는 일절 기록하지 않음.)*
 
 ---
 
@@ -48,10 +48,10 @@
 | 분류 | 대상 | Strict Usable | **Strict 비율** | Loose Usable | 스냅샷 지연 중앙값 (ms) | 텍스트 토큰 중앙값 |
 |---|---:|---:|---:|---:|---:|---:|
 | **Office (Microsoft & Hancom)** | 16 | 16 | **100.0%** | 16 | 202.2 | 341.0 |
-| **Win32 / Native / Qt / Tk** | 16 | 12 | **75.0%** | 12 | 81.2 | 171.5 |
+| **Win32 / Native / Qt / Tk** | 16 | 13 | **81.2%** | 13 | 92.8 | 175.0 |
 | **UWP / WinUI / Store** | 28 | 20 | **71.4%** | 20 | 61.6 | 308.5 |
 | **Electron / Chromium / CEF / WebView2** | 12 | 7 | **58.3%** | 7 | 59.0 | 448.0 |
-| **전체 합계** | **72** | **55** | **76.4%** | **55** | **86.9** | **309.0** |
+| **전체 합계** | **72** | **56** | **77.8%** | **56** | **91.9** | **303.5** |
 
 ### 3.2 세부 프레임워크별 집계
 
@@ -60,11 +60,11 @@
 | Microsoft Office (`ms_office`) | 11 | 11 | **100.0%** | Word, Excel, PowerPoint, Access, OneNote, Outlook (classic), Spreadsheet Compare |
 | 한컴오피스 2024 (`hancom_office`) | 5 | 5 | **100.0%** | 한글 2024, 한셀 2024, 한쇼 2024, 한워드 2024, 한PDF 2024 |
 | Win32 Tcl/Tk (`win32_tk`) | 4 | 4 | **100.0%** | Git GUI, IDLE (Python 3.10 / 3.11 / 3.12) |
+| Win32 Qt (`win32_qt`) | 3 | 3 | **100.0%** | Nsight Compute, Nsight Systems, 카카오톡 |
 | Chromium Browser (`chromium_browser`) | 1 | 1 | **100.0%** | Microsoft Edge |
 | Electron (`electron`) | 5 | 4 | **80.0%** | Discord, Slack, Comfy Desktop, Alt *(미측정 1: 실행 중 트레이 WD Discovery)* |
 | UWP / WinUI (`uwp_winui`) | 28 | 20 | **71.4%** | 메모장, 그림판, 설정, 시계, 날씨, 스토어, 미디어 플레이어, Windows 보안 등 |
 | Win32 Native (`win32_native`) | 9 | 6 | **66.7%** | 파일 탐색기, 제어판, 문자표, 시스템 정보, 반디집, WMP Legacy |
-| Win32 Qt (`win32_qt`) | 3 | 2 | **66.7%** | Nsight Compute, Nsight Systems *(미측정 1: 실행 중 트레이 카카오톡)* |
 | CEF / Chromium (`cef_chromium`) | 3 | 1 | **33.3%** | Spotify *(미측정 1: 실행 중 트레이 NVIDIA App · 창 없음 1: Myth.Cool)* |
 | WebView2 MSIX (`webview2_msix`) | 3 | 1 | **33.3%** | Microsoft Clipchamp *(로그인 셸 2: Microsoft Teams, Outlook 신규)* |
 
@@ -74,24 +74,24 @@
 
 | 지표 | p50 (중앙값) | p95 | 평균 | 비고 |
 |---|---:|---:|---:|---|
-| **스냅샷 지연 (`snapshot_ms`)** | **`86.9 ms`** | `472.9 ms` | `152.2 ms` | 창이 열린 66개 앱 기준 (`100 ms` 미만 비중 과반) |
-| **CUOP 텍스트 토큰 (`usable`)** | **`309.0 tok`** | `725.6 tok` | `373.8 tok` | `tiktoken o200k_base`, 55개 usable 앱 기준 |
-| **스크린샷 환산 토큰 (`usable`)** | — | — | `1,145.1 tok` | 물리 픽셀 기준 (`1568px` / `1.15MP` cap) |
-| **텍스트 / 스크린샷 비율 (`usable`)** | **`0.364x`** | — | **`0.374x`** | 단일 스크린샷 대비 **−62.6% ~ −63.6% 토큰 절감** |
+| **스냅샷 지연 (`snapshot_ms`)** | **`91.9 ms`** | `471.1 ms` | `153.2 ms` | 창이 열린 67개 앱 기준 (`100 ms` 미만 비중 과반) |
+| **CUOP 텍스트 토큰 (`usable`)** | **`303.5 tok`** | `725.5 tok` | `371.8 tok` | `tiktoken o200k_base`, 56개 usable 앱 기준 |
+| **스크린샷 환산 토큰 (`usable`)** | — | — | `1,130.9 tok` | 물리 픽셀 기준 (`1568px` / `1.15MP` cap) |
+| **텍스트 / 스크린샷 비율 (`usable`)** | **`0.370x`** | — | **`0.381x`** | 단일 스크린샷 대비 **−61.9% ~ −63.0% 토큰 절감** |
 
 ---
 
-## 5. 비통과(Non-Usable) 17개 앱 원인 분석
+## 5. 비통과(Non-Usable) 16개 앱 원인 분석
 
 | 실패 버킷 | 건수 | 해당 앱 | 원인 및 기술 해석 |
 |---|---:|---|---|
-| **`insufficient_named_refs`** | 5 | Microsoft Teams, Outlook (신규), Family, 개발자 홈, 팟플레이어 (재생 전용) | **WebView2 로그인 셸(4종)**: 미로그인 상태에서 창 프레임 버튼 4개만 노출(`4/4` named, 5개 미만). **팟플레이어 재생 전용**: 커스텀 스킨 UI로 이름 있는 컨트롤 0개. |
-| **`empty_or_opaque_tree`** | 4 | Calendar, Files, People (`M365Companions`), 팟플레이어 64 비트 | **M365 동반 앱 3종**: 회사/학교 계정 로그인 전 빈 WebView2 컨테이너(노드 1개)만 노출. **팟플레이어**: Direct3D/커스텀 스킨 드로잉(노드 11개 중 조작 가능 ref 0개) → **Partial Vision 폴백 대상**. |
+| **`insufficient_named_refs`** | 5 | Microsoft Teams, Outlook (신규), Family, 개발자 홈, 팟플레이어 (재생 전용) | **WebView2 로그인 셸(4종)**: 미로그인 상태에서 창 프레임 버튼 4개만 노출(`4/4` named, 5개 미만). **팟플레이어 재생 전용**: 커스텀 스킨 UI가 이름 없는 `group`(20)·`list`(1)·`textbox`(1)만 노출해 이름 있는 컨트롤 0개. |
+| **`empty_or_opaque_tree`** | 4 | Calendar, Files, People (`M365Companions`), 팟플레이어 64 비트 | **M365 동반 앱 3종**: 회사/학교 계정 로그인 전 빈 WebView2 컨테이너(노드 1개)만 노출. **팟플레이어**: Direct3D/커스텀 스킨 드로잉으로 창(1)+이름 없는 `group`(10)만 노출(조작 가능 ref 0개) → **Partial Vision 폴백 대상**. |
 | **`no_window`** | 3 | OneNote(으)로 보내기, 휴대폰과 연결, Myth.Cool | 백그라운드 트레이/프린터 도우미(`ONENOTEM.EXE`) 또는 계정 연동 대기 백그라운드 호스트로 단독 최상위 창이 열리지 않음. |
-| **`running_no_visible_window`** | 3 | 카카오톡, NVIDIA App, WD Discovery | **안전 정책(읽기 전용)**: 테스트 전부터 사용자 세션 트레이에서 백그라운드 실행 중이며 열린 창이 없어, 기존 사용자 앱을 조작·재실행하지 않는 안전 불변식에 따라 미측정 처리. |
+| **`running_no_visible_window`** | 2 | NVIDIA App, WD Discovery | **안전 정책(읽기 전용)**: 테스트 전부터 사용자 세션 트레이에서 백그라운드 실행 중이며 열린 창이 없어, 기존 사용자 앱을 조작·재실행하지 않는 안전 불변식에 따라 미측정 처리. |
 | **`token_heavy`** | 2 | **계산기**, **캡처 도구** | **1.0x DPI 소형 창 역전**: 두 앱 모두 UIA 트리는 **100% 정상**(계산기 `38/38` named · `76.6 ms`, 캡처 도구 `12/12` named · `53.3 ms`). 단, macOS `2x` Retina와 달리 Windows `1.0x` 모니터에서는 소형 창(`502×761`, `516×239`)의 스크린샷 토큰(`509`, `164`)이 작아 `text < shot` 엄격 부등식만 미충족(`1.09x`, `1.62x`). `1.5x–2.0x` HiDPI 환경에서는 즉시 통과. |
 
-> **macOS(`92.2%`)와의 차이 요약**: macOS는 `2x` Retina 디스플레이로 소형 앱(`Calculator` 등)도 스크린샷 토큰이 ~1,500 tok으로 계산되어 `token_heavy` 탈락이 거의 없고, 서드파티 앱 상당수가 네이티브 AppKit/Catalyst인 반면, Windows 실기 환경에는 **트레이 상주 앱(3종)**, **미로그인 M365/WebView2 앱(7종)**, **커스텀 스킨 Win32 앱(2종)**, **`1.0x` DPI 소형 창(2종)**이 혼재합니다. 실제 창이 열리고 UIA가 노출되는 앱 기준으로는 **57/69 (82.6%)**, Microsoft/한컴 Office는 **16/16 (100.0%)**에 달합니다.
+> **macOS(`92.2%`)와의 차이 요약**: macOS는 `2x` Retina 디스플레이로 소형 앱(`Calculator` 등)도 스크린샷 토큰이 ~1,500 tok으로 계산되어 `token_heavy` 탈락이 거의 없고, 서드파티 앱 상당수가 네이티브 AppKit/Catalyst인 반면, Windows 실기 환경에는 **트레이 상주 앱(2종)**, **미로그인 M365/WebView2 앱(7종)**, **커스텀 스킨 Win32 앱(2종)**, **`1.0x` DPI 소형 창(2종)**이 혼재합니다. 실제 창이 열리고 UIA가 노출되는 앱 기준으로는 **58/70 (82.9%)**, Microsoft/한컴 Office는 **16/16 (100.0%)**에 달합니다.
 
 ---
 
@@ -147,6 +147,7 @@
 | 시스템 정보 | win32 | usable | usable | 159 | 67 | 30/65 | 442.6 | 505 | 1533 | 0.33 | 2460x1292 | skeleton |
 | 제어판 | win32 | usable | usable | 63 | 44 | 43/43 | 112.0 | 725 | 1080 | 0.67 | 1074x754 | |
 | 카메라 | uwp | usable | usable | 15 | 5 | 5/5 | 45.9 | 148 | 1533 | 0.10 | 2576x1408 | |
+| 카카오톡 | win32 | usable | usable | 21 | 21 | 17/19 | 223.1 | 262 | 351 | 0.75 | 406x649 | |
 | 파일 탐색기 | win32 | usable | usable | 123 | 83 | 28/76 | 193.5 | 672 | 1513 | 0.44 | 1297x875 | skeleton |
 | 피드백 허브 | uwp | usable | usable | 54 | 18 | 17/17 | 101.3 | 447 | 1190 | 0.38 | 1168x764 | |
 | 한PDF 2024 | office | usable | usable | 26 | 24 | 10/10 | 165.6 | 240 | 1533 | 0.16 | 2576x1408 | |
@@ -166,10 +167,9 @@
 | WD Discovery | electron_chromium | fail | fail | 0 | 0 | 0/0 | — | 0 | 0 | — | — | `running_no_visible_window` (read-only) |
 | 개발자 홈 | uwp | fail | fail | 17 | 6 | 4/4 | 103.6 | 156 | 332 | 0.47 | 482x516 | `insufficient_named_refs` (4/4 refs) |
 | 계산기 | uwp | fail | fail | 54 | 38 | 38/38 | 76.6 | 554 | 509 | 1.09 | 502x761 | `token_heavy` (1x DPI 소형 창; UIA 100%) |
-| 카카오톡 | win32 | fail | fail | 0 | 0 | 0/0 | — | 0 | 0 | — | — | `running_no_visible_window` (read-only) |
 | 캡처 도구 | uwp | fail | fail | 20 | 13 | 12/12 | 53.3 | 266 | 164 | 1.62 | 516x239 | `token_heavy` (1x DPI 소형 창; UIA 100%) |
-| 팟플레이어 64 비트 | win32 | fail | fail | 11 | 11 | 0/0 | 49.3 | 21 | 872 | 0.02 | 997x656 | `empty_or_opaque_tree` (커스텀 스킨) |
-| 팟플레이어 64 비트 (재생 전용) | win32 | fail | fail | 23 | 2 | 0/1 | 69.7 | 33 | 385 | 0.09 | 723x399 | `insufficient_named_refs` (커스텀 스킨) |
+| 팟플레이어 64 비트 | win32 | fail | fail | 11 | 11 | 0/0 | 47.9 | 19 | 872 | 0.02 | 997x656 | `empty_or_opaque_tree` (커스텀 스킨 · 0 actionable) |
+| 팟플레이어 64 비트 (재생 전용) | win32 | fail | fail | 23 | 2 | 0/1 | 66.9 | 35 | 385 | 0.09 | 723x399 | `insufficient_named_refs` (커스텀 스킨 · 0 named) |
 | 휴대폰과 연결 | uwp | fail | fail | 0 | 0 | 0/0 | — | 0 | 0 | — | — | `no_window` (timeout) |
 
 ---
