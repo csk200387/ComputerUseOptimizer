@@ -1601,6 +1601,7 @@ def build_cuop_mcp_env(
     step_log: Path,
     *,
     overlay: bool = False,
+    overlay_record: bool = False,
 ) -> dict[str, str]:
     """Build isolated environment variables for CUOP's Windows MCP server."""
     if not cuop_home.is_absolute():
@@ -1608,13 +1609,16 @@ def build_cuop_mcp_env(
     apps = [a.strip().lower() for a in allow_apps if a.strip()]
     if not apps:
         raise ValueError("allow_apps must be non-empty")
-    return {
+    env = {
         "CUOP_HOME": str(cuop_home.resolve()),
         "CUOP_OVERLAY": "1" if overlay else "0",
         "CUOP_RUN_ID": run_id,
         "CUOP_STEP_LOG": str(step_log.resolve()),
         "CUOP_ALLOW_APPS": ",".join(dict.fromkeys(apps)),
     }
+    if overlay_record:
+        env["CUOP_OVERLAY_RECORD"] = "1"
+    return env
 
 
 def write_cua_launcher(rt: CodexCuRuntime, dest: Path) -> Path:
@@ -1655,6 +1659,7 @@ def build_codex_app_server_command(
     codex_cu_runtime: CodexCuRuntime | None = None,
     project_root: Path = ROOT,
     overlay: bool = False,
+    overlay_record: bool = False,
     disable_mcp_servers: Sequence[str] = (),
     cu_args: Sequence[str] = ("mcp",),
 ) -> list[str]:
@@ -1727,6 +1732,7 @@ def build_codex_app_server_command(
             run_id,
             step_log or (DEFAULT_OUT_DIR / "steps-cuop.jsonl"),
             overlay=overlay,
+            overlay_record=overlay_record,
         )
         server_cfg = {
             "command": uv_bin or resolve_uv_bin(),
@@ -2309,6 +2315,45 @@ def _launch_windows_app(
                 os.environ[k] = v
 
 
+def _shutdown_overlay(cuop_home: Path, *, save_log_to: Path | None = None, timeout_s: float = 4.0) -> dict[str, Any]:
+    """Send clean `quit` to this run's CUOP overlay renderer, wait for exit, and preserve overlay.log."""
+    from cuop.overlay import client as hud
+
+    old_home = os.environ.get("CUOP_HOME")
+    info: dict[str, Any] = {"was_alive": False, "exited": True, "failed_marker": False, "log_bytes": 0}
+    try:
+        os.environ["CUOP_HOME"] = str(cuop_home)
+        was_alive = hud._alive()  # pyright: ignore[reportPrivateUsage]
+        info["was_alive"] = was_alive
+        if was_alive:
+            hud.send({"kind": "quit"}, spawn=False)
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline and hud._alive():  # pyright: ignore[reportPrivateUsage]
+                time.sleep(0.05)
+            info["exited"] = not hud._alive()  # pyright: ignore[reportPrivateUsage]
+            time.sleep(0.2)  # let Windows release overlay.log file handle before TemporaryDirectory cleanup
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        if old_home is None:
+            os.environ.pop("CUOP_HOME", None)
+        else:
+            os.environ["CUOP_HOME"] = old_home
+
+    info["failed_marker"] = (cuop_home / "overlay.failed").exists()
+    log_path = cuop_home / "overlay.log"
+    if log_path.is_file():
+        try:
+            data = log_path.read_bytes()
+            info["log_bytes"] = len(data)
+            if save_log_to is not None:
+                save_log_to.parent.mkdir(parents=True, exist_ok=True)
+                save_log_to.write_bytes(data)
+        except OSError:
+            pass
+    return info
+
+
 def run_one(
     scenario_id: str,
     harness: str,
@@ -2322,6 +2367,7 @@ def run_one(
     codex_cu_runtime: CodexCuRuntime | None = None,
     timeout_s: int | None = None,
     overlay: bool = False,
+    overlay_record: bool = False,
     on_phase: Callable[[str, str, dict[str, Any] | None], None] | None = None,
 ) -> tuple[dict[str, Any], RateLimitInfo]:
     """Execute one isolated Windows benchmark run and return (jsonl_row, rate_limit_info)."""
@@ -2547,6 +2593,7 @@ def run_one(
                     codex_cu_bin=codex_cu_bin,
                     codex_cu_runtime=codex_cu_runtime,
                     overlay=overlay,
+                    overlay_record=overlay_record,
                 )
             except (Exception, SystemExit) as exc:
                 return (
@@ -2664,6 +2711,18 @@ def run_one(
         finally:
             if on_phase is not None:
                 on_phase("teardown", "terminating owned target app PIDs", None)
+            if overlay and harness == "cuop":
+                ov_info = _shutdown_overlay(
+                    cuop_home,
+                    save_log_to=out_dir / "runs" / f"{scenario_id}-{harness}-{run_id}-overlay.log",
+                )
+                if on_phase is not None:
+                    on_phase(
+                        "teardown",
+                        f"overlay shutdown was_alive={ov_info['was_alive']} exited={ov_info['exited']} "
+                        f"failed={ov_info['failed_marker']} log_bytes={ov_info['log_bytes']}",
+                        ov_info,
+                    )
             if owned_by_bundle.get("notepad.exe"):
                 _close_notepad_tab_safely(work_dir / "close-home")
             for bundle in list(spec.check_bundles):
@@ -2972,6 +3031,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--timeout", type=int, default=None, help="Override per-run timeout in seconds")
     parser.add_argument("--overlay", action="store_true", help="Enable CUOP visual HUD overlay (default: off)")
     parser.add_argument(
+        "--overlay-record",
+        action="store_true",
+        help="Allow screen recording/capture of the CUOP overlay (sets CUOP_OVERLAY_RECORD=1)",
+    )
+    parser.add_argument(
         "--summarize",
         action="store_true",
         help="Read runs.jsonl from --out-dir and print scenario-by-scenario & overall comparison table",
@@ -3162,6 +3226,7 @@ def run_batch(args: argparse.Namespace) -> int:
                 codex_cu_runtime=codex_cu_runtime,
                 timeout_s=args.timeout,
                 overlay=args.overlay,
+                overlay_record=args.overlay_record,
                 on_phase=_on_phase,
             )
 

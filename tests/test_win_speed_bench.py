@@ -326,6 +326,39 @@ def test_build_codex_app_server_commands_cuop_and_codex_cu(tmp_path: Path) -> No
     # Relative step_log must always resolve to an absolute path so codex app-server temp cwd never fails
     rel_env = wsb.build_cuop_mcp_env(home, spec.allow_apps, "run12345", Path("logs/rel/steps.jsonl"))
     assert Path(rel_env["CUOP_STEP_LOG"]).is_absolute()
+    assert rel_env["CUOP_OVERLAY"] == "0"
+    assert "CUOP_OVERLAY_RECORD" not in rel_env
+
+    # --overlay and --overlay-record flags propagate CUOP_OVERLAY=1 and CUOP_OVERLAY_RECORD=1
+    ov_env = wsb.build_cuop_mcp_env(
+        home, spec.allow_apps, "run12345", tmp_path / "steps.jsonl", overlay=True, overlay_record=True
+    )
+    assert ov_env["CUOP_OVERLAY"] == "1"
+    assert ov_env["CUOP_OVERLAY_RECORD"] == "1"
+
+    cmd_cuop_ov = wsb.build_codex_app_server_command(
+        "cuop",
+        "run12345",
+        home,
+        spec,
+        effort="medium",
+        step_log=tmp_path / "steps.jsonl",
+        codex_bin="codex.exe",
+        uv_bin="uv.exe",
+        project_root=tmp_path,
+        overlay=True,
+        overlay_record=True,
+    )
+    joined_cuop_ov = " ".join(cmd_cuop_ov)
+    assert 'CUOP_OVERLAY="1"' in joined_cuop_ov
+    assert 'CUOP_OVERLAY_RECORD="1"' in joined_cuop_ov
+
+    default_args = wsb.parse_args([])
+    assert default_args.overlay is False
+    assert default_args.overlay_record is False
+    ov_args = wsb.parse_args(["--overlay", "--overlay-record"])
+    assert ov_args.overlay is True
+    assert ov_args.overlay_record is True
 
     with pytest.raises(FileNotFoundError, match="codex-computer-use.exe"):
         wsb.build_codex_app_server_command("codex_cu", "run12345", home, spec, codex_cu_bin=None)
