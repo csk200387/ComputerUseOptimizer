@@ -7,7 +7,7 @@ CUOP 진입점은 `cuop <command>` (Python, `src/cuop/desktop/` · Windows 백�
 > **검증 기준 (branch `feat/windows-uia`, 커밋 `0689534` · `28f5756` + Wave 3)**
 > - 정적 검사: `uv run ruff check` 통과(0 errors) · `uv run pyright` 0 errors / 0 warnings
 > - 테스트 스위트: `uv run pytest -q` → **497 passed, 120 skipped** (Windows 전용 테스트: `test_win_uia.py` · `test_win_actions.py` · `test_win_system.py` · `test_win_overlay.py`(20) · `test_win_profiles.py`(35) · `test_win_bench.py`(12) · `test_win_web.py`(7) · `test_win_compare.py`(4) · `test_overlay_windows.py` · `test_desktop_wire.py`)
-> - Windows 실기 E2E: CLI 라이브 스모크 + `WebCollector`/`cuop-mcp --platform windows` Playwright Chromium & `<canvas>` Partial Vision 검증 + `benchmarks/windows_probe.py`(**8/9 앱 ok, 0 errors, 중앙값 166.8 ms**) + `benchmarks/windows_smoke_agents.py`(Claude Code · Codex CLI **4/4 PASS**) + `benchmarks/windows_compare.py`(실무 W1·W2 **4/4 6/6 만점**, [`docs/benchmarks/windows-results.md`](../benchmarks/windows-results.md))
+> - Windows 실기 E2E: CLI 라이브 스모크 + `WebCollector`/`cuop-mcp --platform windows` Playwright Chromium & `<canvas>` Partial Vision 검증 + `benchmarks/windows_coverage.py`(설치 앱 전수 커버리지 **55/72 = 76.4% strict usable · Office 16/16 = 100% · p50 86.9 ms · 중앙값 309 tok**, [`docs/benchmarks/windows-coverage.md`](../benchmarks/windows-coverage.md)) + `benchmarks/windows_probe.py`(**8/9 앱 ok, 0 errors, 중앙값 166.8 ms**) + `benchmarks/windows_smoke_agents.py`(Claude Code · Codex CLI **4/4 PASS**) + `benchmarks/windows_compare.py`(실무 W1·W2 **4/4 6/6 만점**, [`docs/benchmarks/windows-results.md`](../benchmarks/windows-results.md))
 
 ---
 
@@ -170,6 +170,12 @@ CUOP 진입점은 `cuop <command>` (Python, `src/cuop/desktop/` · Windows 백�
 ---
 
 ## 11. Windows 실측 프로브 및 에이전트 E2E 요약
+
+### 설치 앱 전수 UIA 커버리지 (`benchmarks/windows_coverage.py` → [`docs/benchmarks/windows-coverage.md`](../benchmarks/windows-coverage.md))
+macOS `benchmarks/coverage.py`와 동일한 엄격 기준(`strict_named >= 5` 또는 완전 비-스켈레톤 창 전체 이름 있음 + `text_tokens < shot_tokens`)으로 Windows 11 설치 앱 207개 중 안전 제외 135개를 뺀 **72개 GUI 앱**을 전수 프로브:
+- **엄격 기준 쓸 만함**: **55 / 72 (76.4%)** *(실제 창 열린 69개 기준 **79.7%**, 1x DPI 소형 창 토큰 역전 2종 제외 UIA 노출 기준 **57/72 = 79.2%**)*
+- **유형별**: Office(MS + 한컴) **16/16 (100.0%)** · Win32/Qt/Tk **12/16 (75.0%)** · UWP/WinUI **20/28 (71.4%)** · Electron/Chromium/WebView2 **7/12 (58.3%)**
+- **성능 · 효율**: 스냅샷 지연 **p50 `86.9 ms` / p95 `472.9 ms`**, 텍스트 토큰 **중앙값 `309.0 tok`** (스크린샷 대비 중앙값 **`0.364x`**, −63.6% 절감), 잔류 창 0건
 
 ### UIA 앱 프로브 (`benchmarks/windows_probe.py --include-office`)
 - 결과: **8/9 앱 성공, 1건 건너뜀**(Edge 미실행, 읽기 전용 정책), **0 errors** · 중앙값 **166.8 ms** · 평균 **456.1 text tokens**

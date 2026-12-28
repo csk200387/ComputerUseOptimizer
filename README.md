@@ -33,8 +33,8 @@
 | **macOS · `cua-driver 0.38.0`** MCP | `Sonnet 5.5` | S1–S5 × 5회 (50회) | **1.59x 빠름** *(−36.9%)* | **−86.6% (7.5x)** | **−65.9%** | **−54.9%** |
 | **macOS · Claude 공식 스택** (`CU` + `Chrome`) | `Sonnet 5.5` | S3 × 5회 (15회) | **1.85x 빠름** *(−46.0%)* | **−60.3%** | **−62.7%** | **−58.3%** |
 
-- Windows 최대 **3.50배 빠른 완료**(S4 Codex CU 대비, **25/25 vs 25/25 전원 6/6 만점**, 전 시나리오 토큰·비용 100% 비겹침), macOS 최대 **2.46배 빠른 완료**(S5 Codex CU 대비) · 설치 앱 커버리지 **95/103 (92.2%)**.
-- **상세 벤치마크 결과 → Windows 50회 리포트 [`docs/benchmarks/windows-codex-cu.md`](docs/benchmarks/windows-codex-cu.md) · macOS 115회 리포트 [`benchmarks/README.md`](benchmarks/README.md)** ([`docs/benchmarks/`](docs/benchmarks/README.md))
+- Windows 최대 **3.50배 빠른 완료**(S4 Codex CU 대비, **25/25 vs 25/25 전원 6/6 만점**, 전 시나리오 토큰·비용 100% 비겹침) · 설치 앱 UIA 커버리지 **55/72 (76.4%, Office 16/16 100%)**, macOS 최대 **2.46배 빠른 완료**(S5 Codex CU 대비) · 설치 앱 커버리지 **95/103 (92.2%)**.
+- **상세 벤치마크 결과 → Windows 50회 리포트 [`docs/benchmarks/windows-codex-cu.md`](docs/benchmarks/windows-codex-cu.md) · Windows 설치 앱 커버리지 [`docs/benchmarks/windows-coverage.md`](docs/benchmarks/windows-coverage.md) · macOS 115회 리포트 [`benchmarks/README.md`](benchmarks/README.md)** ([`docs/benchmarks/`](docs/benchmarks/README.md))
 
 ---
 
@@ -97,6 +97,7 @@ uv run cuop snapshot --app "Calculator" --format text
 - 조작 앱 화이트리스트: `$env:CUOP_ALLOW_APPS="calculatorapp.exe,notepad.exe"`
 - Windows UIA 상세 지원 현황 · 플랫폼 차이 → [`docs/parity/PARITY_WINDOWS.md`](docs/parity/PARITY_WINDOWS.md)
 - Windows 실무 5종 Codex CU vs CUOP 50회 벤치마크 리포트 (**2.26x 빠름 · 토큰 −73.6% · 비용 −61.0% · 25/25 vs 25/25 만점**) → [`docs/benchmarks/windows-codex-cu.md`](docs/benchmarks/windows-codex-cu.md)
+- Windows 설치 앱 UIA 커버리지 리포트 (**55/72 (76.4%) strict usable · Office 16/16 (100%) · 지연 중앙값 86.9 ms · 토큰 중앙값 309 tok**) → [`docs/benchmarks/windows-coverage.md`](docs/benchmarks/windows-coverage.md)
 - Windows 멀티앱 에이전트 비교 리포트 (W1 그룹웨어+KTX `<canvas>` · W2 Excel+메모장, Claude·Codex **4/4 6/6 만점**) → [`docs/benchmarks/windows-results.md`](docs/benchmarks/windows-results.md)
 
 ---
