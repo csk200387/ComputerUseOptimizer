@@ -34,6 +34,7 @@ from cuop.overlay.macos import (
     HUDState,
     W,
     _operation_identity,
+    bounds_rect,
     ease_out_cubic,
     sharing_type,
     target_point,
@@ -400,22 +401,10 @@ def _run(class_name: str) -> None:
             self.ripple_start = time.monotonic()
 
         def _highlight(self, b: object) -> None:
-            if not isinstance(b, Mapping):
+            rect_f = b if isinstance(b, tuple) and len(b) == 4 else bounds_rect(b)
+            if rect_f is None:
                 return
-            bx, by = b.get("x"), b.get("y")
-            bw, bh = b.get("width", b.get("w", 0)), b.get("height", b.get("h", 0))
-            if (
-                not isinstance(bx, (int, float))
-                or isinstance(bx, bool)
-                or not isinstance(by, (int, float))
-                or isinstance(by, bool)
-                or not isinstance(bw, (int, float))
-                or isinstance(bw, bool)
-                or not isinstance(bh, (int, float))
-                or isinstance(bh, bool)
-            ):
-                return
-            x, y, w, h = float(bx), float(by), float(bw), float(bh)
+            x, y, w, h = rect_f
             s = monitor_at(x + w / 2, y + h / 2)[2]
             pad = 4 * s
             screen: Rect = (
@@ -445,8 +434,8 @@ def _run(class_name: str) -> None:
             if msg.get("phase") == "start":
                 self.head = f"CUOP · step {step}" + (f" · {msg['session']}" if msg.get("session") else "")
                 self.now_text = f"▶ {cmd} {label}"
-                if b := msg.get("bounds"):
-                    self._highlight(b)
+                if (hb := self.highlight_bounds(msg)) is not None:
+                    self._highlight(hb)
                 if pt is not None:
                     self._trigger_ripple(pt)
                     self.rippled_ops[key] = pt
@@ -454,6 +443,8 @@ def _run(class_name: str) -> None:
                 mark = "✓" if msg.get("ok") else f"✗ {msg.get('code') or ''}"
                 self.now_text = f"{mark} {cmd} {label}" + (f"  {msg['ms']} ms" if msg.get("ms") else "")
                 self.recent = [f"{step:>3} {mark} {cmd} {label}", *self.recent][:5]
+                if (hb := self.highlight_bounds(msg)) is not None:
+                    self._highlight(hb)
                 started = self.rippled_ops.pop(key, None)
                 if pt is not None and started != pt:
                     self._trigger_ripple(pt)

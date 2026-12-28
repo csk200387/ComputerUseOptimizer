@@ -10,11 +10,14 @@ import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from cuop.desktop import cli, commands
+from cuop.desktop.errors import ok
 from cuop.overlay import client
 from cuop.overlay.macos import BADGE_H, BADGE_OFFSET_X, BADGE_OFFSET_Y, BADGE_W, HUDState
 from cuop.overlay.windows import (
@@ -24,6 +27,7 @@ from cuop.overlay.windows import (
     display_affinity,
     pid_alive,
 )
+from cuop.schema import Bounds
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Win32 API")
 
@@ -185,6 +189,109 @@ def test_hud_state_with_windows_pid_alive() -> None:
 
     state.tick(501.0)
     assert not state.visible and not state.in_flight
+
+
+# ── Live bounds resolution & end-phase highlight refresh ──────────────────────────────────────────
+
+
+def test_live_bounds_and_result_bounds_with_overlay_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    stale = Bounds(x=10, y=20, w=80, h=30)
+    live = Bounds(x=120, y=240, w=90, h=32)
+    entry = SimpleNamespace(role="button", name="Submit", bounds=stale)
+
+    def fake_resolve(_ref: str) -> tuple[None, str, SimpleNamespace]:
+        return (None, "e1", entry)
+
+    def fake_read_tree(_el: object, **_kw: Any) -> tuple[SimpleNamespace, None]:
+        return (SimpleNamespace(bounds=live), None)
+
+    fake_ns = SimpleNamespace(resolve=fake_resolve)
+    fake_ax = SimpleNamespace(read_tree=fake_read_tree)
+
+    # 1) Live read succeeds -> prefers live node.bounds over stale entry.bounds
+    with (
+        patch.object(commands, "resolve_ref", return_value=(None, "e1", entry, object())),
+        patch.object(commands, "ax", return_value=fake_ax),
+    ):
+        assert cli._live_bounds(fake_ns, "@s1:e1") == {"x": 120.0, "y": 240.0, "width": 90.0, "height": 32.0}
+
+    # 2) Live read fails -> gracefully falls back to entry.bounds
+    with patch.object(commands, "resolve_ref", side_effect=RuntimeError("mocked ax unavailable")):
+        assert cli._live_bounds(fake_ns, "@s1:e1") == {"x": 10.0, "y": 20.0, "width": 80.0, "height": 30.0}
+
+    # 3) _result_bounds extracts data.target.bounds (width/height or w/h)
+    assert cli._result_bounds({"data": {"target": {"bounds": {"x": 1, "y": 2, "width": 30, "height": 40}}}}) == {
+        "x": 1.0,
+        "y": 2.0,
+        "width": 30.0,
+        "height": 40.0,
+    }
+    assert cli._result_bounds({"data": {"target": {"bounds": {"x": 5, "y": 6, "w": 7, "h": 8}}}}) == {
+        "x": 5.0,
+        "y": 6.0,
+        "width": 7.0,
+        "height": 8.0,
+    }
+    assert cli._result_bounds({"data": {}}) is None
+
+    # 4) CUOP_OVERLAY=0 skips _live_bounds completely (zero overhead)
+    monkeypatch.setenv("CUOP_OVERLAY", "0")
+    fake_ctx = SimpleNamespace(ns=fake_ns, session=None)
+    result = ok("click", {"target": {"bounds": {"x": 200, "y": 300, "width": 50, "height": 20}}}), 0
+    with (
+        patch.object(cli, "dispatch", return_value=result),
+        patch.object(cli, "_live_bounds") as live_mock,
+        patch.object(client, "send") as send,
+    ):
+        assert cli.observed("click", fake_ctx, {"ref": "@s1:e1"}, {}) == result  # type: ignore[arg-type]
+        live_mock.assert_not_called()
+        send.assert_not_called()
+
+    # 5) CUOP_OVERLAY=1 sends live start bounds and includes end bounds from data.target.bounds
+    monkeypatch.setenv("CUOP_OVERLAY", "1")
+    with (
+        patch.object(commands, "resolve_ref", return_value=(None, "e1", entry, object())),
+        patch.object(commands, "ax", return_value=fake_ax),
+        patch.object(cli, "dispatch", return_value=result),
+        patch.object(client, "send") as send,
+    ):
+        assert cli.observed("click", fake_ctx, {"ref": "@s1:e1"}, {}) == result  # type: ignore[arg-type]
+        assert send.call_count == 2
+        start_ev, end_ev = send.call_args_list[0].args[0], send.call_args_list[1].args[0]
+        assert start_ev["bounds"] == {"x": 120.0, "y": 240.0, "width": 90.0, "height": 32.0}
+        assert end_ev["bounds"] == {"x": 200.0, "y": 300.0, "width": 50.0, "height": 20.0}
+
+
+def test_hud_state_highlight_bounds_refreshes_only_when_end_differs() -> None:
+    state = HUDState(panel_idle_hide=5.0)
+    b_start = {"x": 100, "y": 200, "width": 80, "height": 30}
+    b_moved = {"x": 100, "y": 320, "width": 80, "height": 30}
+
+    # Same bounds on end -> no redundant highlight refresh, entry cleaned up
+    start_same = {"kind": "step", "phase": "start", "op": "same", "step": 1, "command": "click", "bounds": b_start}
+    end_same = {"kind": "step", "phase": "end", "op": "same", "step": 1, "command": "click", "bounds": b_start}
+    assert state.handle_event(start_same, 1.0)
+    assert state.highlight_bounds(start_same) == (100.0, 200.0, 80.0, 30.0)
+    assert state.handle_event(end_same, 2.0)
+    assert state.highlight_bounds(end_same) is None
+    assert "same" not in state.highlighted_ops
+
+    # Different bounds on end (post-scroll/post-action) -> returns updated bounds for _highlight
+    start_move = {"kind": "step", "phase": "start", "op": "move", "step": 2, "command": "click", "bounds": b_start}
+    end_move = {"kind": "step", "phase": "end", "op": "move", "step": 2, "command": "click", "bounds": b_moved}
+    assert state.handle_event(start_move, 3.0)
+    assert state.highlight_bounds(start_move) == (100.0, 200.0, 80.0, 30.0)
+    assert state.handle_event(end_move, 4.0)
+    assert state.highlight_bounds(end_move) == (100.0, 320.0, 80.0, 30.0)
+    assert "move" not in state.highlighted_ops
+
+    # _hide_all clears tracked highlight state
+    start_hide = {"kind": "step", "phase": "start", "op": "hide", "step": 3, "command": "focus", "bounds": b_start}
+    assert state.handle_event(start_hide, 5.0)
+    assert state.highlight_bounds(start_hide) == (100.0, 200.0, 80.0, 30.0)
+    assert "hide" in state.highlighted_ops
+    state.handle_event({"kind": "hide"}, 6.0)
+    assert not state.highlighted_ops
 
 
 # ── Live Windows overlay E2E smoke tests ──────────────────────────────────────────────────────────

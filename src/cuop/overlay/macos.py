@@ -93,6 +93,26 @@ def target_point(msg: Mapping[str, object]) -> tuple[float, float] | None:
     return None
 
 
+def bounds_rect(b: object) -> tuple[float, float, float, float] | None:
+    """bounds 매핑을 (x, y, w, h) 실수 튜플로 정규화한다. 형식이 틀리면 None."""
+    if not isinstance(b, Mapping):
+        return None
+    bx, by = b.get("x"), b.get("y")
+    bw, bh = b.get("width", b.get("w", 0)), b.get("height", b.get("h", 0))
+    if (
+        not isinstance(bx, (int, float))
+        or isinstance(bx, bool)
+        or not isinstance(by, (int, float))
+        or isinstance(by, bool)
+        or not isinstance(bw, (int, float))
+        or isinstance(bw, bool)
+        or not isinstance(bh, (int, float))
+        or isinstance(bh, bool)
+    ):
+        return None
+    return (float(bx), float(by), float(bw), float(bh))
+
+
 def sharing_type(env: Mapping[str, str] | None = None) -> int:
     """기본 0(NSWindowSharingNone — 에이전트 스크린샷 비노출). 데모 녹화용 `CUOP_OVERLAY_RECORD=1`이면 1(ReadOnly)."""
     src = os.environ if env is None else env
@@ -148,6 +168,7 @@ class HUDState:
         self.session: str | None = None
         self.in_flight: dict[_OperationKey, tuple[int | None, float, str | None]] = {}
         self.rippled_ops: dict[_OperationKey, tuple[float, float]] = {}
+        self.highlighted_ops: dict[_OperationKey, tuple[float, float, float, float]] = {}
 
     def _hide_all(self) -> None:
         self.visible = False
@@ -157,6 +178,20 @@ class HUDState:
         self.mark_until = 0.0
         self.ripple_start = 0.0
         self.rippled_ops.clear()
+        self.highlighted_ops.clear()
+
+    def highlight_bounds(self, msg: Mapping[str, object]) -> tuple[float, float, float, float] | None:
+        """강조 테두리 갱신 대상 bounds. start에서는 기록·반환하고, end에서는 start와 다를 때만 반환한다."""
+        key, _ = _operation_identity(msg)
+        rect = bounds_rect(msg.get("bounds"))
+        if msg.get("phase") == "start":
+            if rect is not None:
+                self.highlighted_ops[key] = rect
+            return rect
+        started = self.highlighted_ops.pop(key, None)
+        if rect is not None and rect != started:
+            return rect
+        return None
 
     def handle_event(self, msg: Mapping[str, object], now: float) -> bool:
         """렌더링할 유효한 단계 이벤트만 True. hide는 즉시 모든 표시를 닫는다."""
@@ -195,6 +230,7 @@ class HUDState:
             if (pid is not None and not self.pid_alive(pid)) or (pid is None and now - started >= STALE_ACTIVE_HIDE):
                 del self.in_flight[key]
                 self.rippled_ops.pop(key, None)
+                self.highlighted_ops.pop(key, None)
                 if not self.in_flight:
                     self._hide_all()
                     return
@@ -456,8 +492,8 @@ def _start_app(path: Path) -> None:
                     f"CUOP · step {step}" + (f" · {msg['session']}" if msg.get("session") else "")
                 )
                 self.now.setStringValue_(f"▶ {cmd} {label}")
-                if b := msg.get("bounds"):
-                    self._highlight(b)
+                if (hb := self.highlight_bounds(msg)) is not None:
+                    self._highlight(hb)
                 if pt is not None and str(cmd) in CLICK_COMMANDS:
                     self._trigger_ripple(*pt)
                     self.rippled_ops[key] = pt
@@ -469,19 +505,19 @@ def _start_app(path: Path) -> None:
             self.recent = [line, *self.recent][:5]
             for row, text in zip(self.rows, [*self.recent, *[""] * 5], strict=False):
                 row.setStringValue_(text)
+            if (hb := self.highlight_bounds(msg)) is not None:
+                self._highlight(hb)
             started_pt = self.rippled_ops.pop(key, None)
             if pt is not None and str(cmd) in CLICK_COMMANDS and started_pt != pt:
                 self._trigger_ripple(*pt)
             self.panel.orderFrontRegardless()
 
-        def _highlight(self, b: dict) -> None:
+        def _highlight(self, b: object) -> None:
+            rect_f = b if isinstance(b, tuple) and len(b) == 4 else bounds_rect(b)
+            if rect_f is None:
+                return
             pad = 4
-            x, y, w, h = (
-                b["x"] - pad,
-                b["y"] - pad,
-                b.get("width", b.get("w", 0)) + 2 * pad,
-                b.get("height", b.get("h", 0)) + 2 * pad,
-            )
+            x, y, w, h = rect_f[0] - pad, rect_f[1] - pad, rect_f[2] + 2 * pad, rect_f[3] + 2 * pad
             self.mark.setFrame_display_(NSMakeRect(x, _screen_h() - y - h, w, h), True)  # AX(왼쪽 위 원점) → Cocoa
             self.mark.contentView().setFrame_(NSMakeRect(0, 0, w, h))
             self.mark.orderFrontRegardless()
