@@ -3,6 +3,7 @@
 import argparse
 import functools
 import os
+import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -19,7 +20,7 @@ from cuop.optimizer import fallback
 from cuop.optimizer.compress import render_diff, render_snapshot
 from cuop.optimizer.diff import diff
 from cuop.optimizer.filter import prune, task_filter
-from cuop.schema import Bounds, FallbackReason, Mode, Platform, StepLog, UISnapshot, VisionFrame
+from cuop.schema import Bounds, FallbackReason, Mode, Platform, Role, StepLog, UIElementNode, UISnapshot, VisionFrame
 
 Args = dict[str, str | int | bool | None]
 Output = str | list[str | Image]  # 관찰 텍스트, Partial Vision이면 + 이미지
@@ -38,6 +39,23 @@ def count_tokens(text: str) -> int:
 def _append(path: Path, entry: StepLog) -> None:
     with path.open("a", encoding="utf-8") as f:
         f.write(entry.model_dump_json() + "\n")
+
+
+def _window_node(snap: UISnapshot) -> UIElementNode | None:
+    """창 노드 — Windows는 window/dialog 루트, web은 document 루트, macOS는 앱 아래 첫 window/dialog."""
+    if snap.root.role in (Role.WINDOW, Role.DIALOG) and snap.root.bounds is not None:
+        return snap.root
+    return fallback.window(snap)
+
+
+def _vision_region(snap: UISnapshot, target: str) -> Bounds:
+    if target == "window":
+        win = _window_node(snap)
+        b = win.bounds if win is not None else None
+        if b is None or not (b.w > 0 and b.h > 0):
+            raise LookupError(f"no visible area for {target!r}")
+        return b
+    return fallback.region(snap, target)
 
 
 def build_server(
@@ -128,11 +146,17 @@ def build_server(
                 sent_nodes = sum(1 for _ in view.root.walk()) - 1  # 루트(앱)는 헤더로만 표시
                 text = render_snapshot(view)
             # Fallback 판정은 원본 스냅샷으로 → 모든 모드가 같은 판단
-            win = fallback.window(snap)
+            win = _window_node(snap)
             area: Bounds | None = None
             if vision is not None:
-                reason, area = "visual_region", fallback.region(snap, vision)
-            elif win is not None and win.bounds is not None and fallback.sparse(win):
+                reason, area = "visual_region", _vision_region(snap, vision)
+            elif (
+                win is not None
+                and win.bounds is not None
+                and win.bounds.w > 0
+                and win.bounds.h > 0
+                and fallback.sparse(win)
+            ):
                 reason, area = "empty_tree", win.bounds
             elif tool != "observe" and d is not None and d.is_empty:
                 reason, text = "no_diff", f"{text}\nhint: no change; {fallback.HINT}"
@@ -262,9 +286,13 @@ def build_server(
     return mcp
 
 
-def main() -> None:
+def default_platform() -> Platform:
+    return "windows" if sys.platform == "win32" else "macos"
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="cuop-mcp", description="CUOP MCP 서버 (stdio)")
-    p.add_argument("--platform", choices=get_args(Platform), default="macos")
+    p.add_argument("--platform", choices=get_args(Platform), default=default_platform())
     p.add_argument("--mode", choices=get_args(Mode), default="full")
     p.add_argument(
         "--browser",
@@ -272,7 +300,11 @@ def main() -> None:
         help="web: 연결할 Chromium 채널(msedge · chrome) · launch(하네스 전용 새 브라우저)",
     )
     p.add_argument("--log", type=Path, default=os.environ.get("CUOP_LOG"), help="Step 로그 JSONL (기본: $CUOP_LOG)")
-    a = p.parse_args()
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    a = parse_args(argv)
     from cuop.collectors.web import WebCollector  # 브라우저 연결은 처음 쓸 때
 
     os_collector = get_collector(a.platform)
@@ -280,3 +312,7 @@ def main() -> None:
     title = None if a.browser == "launch" else getattr(os_collector, "window_title", None)
     web = WebCollector(a.browser, title)
     build_server(os_collector, a.mode, a.log, web, os.environ.get("CUOP_RUN_ID")).run()
+
+
+if __name__ == "__main__":
+    main()

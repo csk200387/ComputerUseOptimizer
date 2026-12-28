@@ -23,6 +23,10 @@ TEXT_LIMIT, VALUE_LIMIT = 10_000, 128 * 1024
 
 
 def _io() -> Any:
+    if sys.platform == "win32":
+        from cuop.collectors import win_actions
+
+        return win_actions
     from cuop.collectors import ax_actions
 
     return ax_actions
@@ -134,7 +138,13 @@ def _checks(node: UIElementNode, need: str | None, editable: bool) -> list[dict[
     # 메뉴 항목은 닫힌 메뉴(크기 0)에서도 AXPress로 실행된다(2026-11-03 확인) — 메뉴를 열어 둘 필요가 없다
     # 코드 편집기(Monaco · CodeMirror)의 입력 칸은 폭 0 · 캐럿 높이의 숨은 textarea다 — 높이가 있으면 보이는 것으로
     caret = node.role is Role.TEXTBOX and b is not None and b.h > 0
-    shown = b is None or (b.w > 0 and b.h > 0) or caret or node.raw_role.startswith("AXMenuItem")
+    shown = (
+        b is None
+        or (b.w > 0 and b.h > 0)
+        or caret
+        or node.raw_role.startswith("AXMenuItem")
+        or node.role is Role.MENUITEM
+    )
     out = [
         {"check": "visible", "status": "pass" if shown else "fail"},
         {"check": "enabled", "status": "fail" if State.DISABLED in node.states else "pass"},
@@ -391,7 +401,7 @@ def _finish(act: Act, live: Live) -> dict[str, Any]:
 
 
 def _menu_item(live: Live) -> bool:
-    return live.entry.raw_role.startswith(("AXMenuBarItem", "AXMenuItem"))
+    return live.entry.raw_role.startswith(("AXMenuBarItem", "AXMenuItem")) or live.node.role is Role.MENUITEM
 
 
 # --- click 계열 ---
@@ -399,7 +409,7 @@ def click(ctx: Ctx, ref: str, timeout_ms: int = 5000) -> dict[str, Any]:
     act = Act("click", ref)
     if ctx.headed:  # 메뉴 명령은 활성 창이 대상 — 백그라운드에선 disabled라 actionability 전에 앱을 앞으로
         _, _, entry, _ = resolve_ref(ctx.ns, ref)
-        if entry.raw_role.startswith(("AXMenuBarItem", "AXMenuItem")):
+        if entry.raw_role.startswith(("AXMenuBarItem", "AXMenuItem")) or entry.role == "menuitem":
             ok = _io().raise_window(None, entry.pid)
             act.step("focus_app", ok)
             if not ok:
@@ -422,7 +432,8 @@ def click(ctx: Ctx, ref: str, timeout_ms: int = 5000) -> dict[str, Any]:
         if not act.ax(io.set_attr(live.el, "AXSelected", True), "ax_selected"):
             raise act.fail("ACTION_NOT_SUPPORTED", f"{ref} publishes no activation; for a text field use focus",
                            kind="no_semantic_activation")  # fmt: skip
-    if live.entry.raw_role.startswith("AXMenuItem"):  # 메뉴는 누른 뒤 닫히는 데 ~0.4초
+    if live.entry.raw_role.startswith("AXMenuItem") or live.node.role is Role.MENUITEM:
+        # 메뉴는 누른 뒤 닫히는 데 ~0.4초
         _wait(lambda: not io.open_surfaces(live.entry.pid, None), 1.0)
     return _finish(act, live)
 
@@ -801,7 +812,7 @@ def focus(ctx: Ctx, ref: str, timeout_ms: int = 5000) -> dict[str, Any]:
 
 
 # --- 상태 ---
-TOGGLE_BUTTONS = ("AXButton/AXToggle", "AXButton/AXToggleButton")
+TOGGLE_BUTTONS = ("AXButton/AXToggle", "AXButton/AXToggleButton", "Button/Toggle")
 
 
 def _checked(live: Live) -> bool | None:
@@ -896,19 +907,24 @@ def select(ctx: Ctx, ref: str, value: str, timeout_ms: int = 5000) -> dict[str, 
     io, m = _io(), ax()
     raw = live.entry.raw_role.split("/", 1)[0]
     want = value.strip()
-    if raw in ("AXPopUpButton", "AXComboBox", "AXMenuButton"):
+    is_popup_like = raw in ("AXPopUpButton", "AXComboBox", "AXMenuButton") or live.node.role in (
+        Role.COMBOBOX,
+        Role.MENUBUTTON,
+    )
+    is_combo = raw == "AXComboBox" or live.node.role is Role.COMBOBOX
+    if is_popup_like:
         io.raise_window(live.window, live.entry.pid) if ctx.headed else None
         item = _find_label(m, live.el, want)
         if item is None:
             opener = live.el
-            if raw == "AXComboBox":
+            if is_combo:
                 opener = next(
                     (c for c in m.attr(live.el, "AXChildren") or () if m.attr(c, "AXRole") == "AXButton"), live.el
                 )
             act.ax(io.perform(opener, "AXPress"), "open_menu")
             _wait(lambda: _find_label(m, live.el, want) is not None, 1.5)
             item = _find_label(m, live.el, want)
-        if item is None and raw == "AXComboBox":
+        if item is None and is_combo:
             io.set_attr(live.el, "AXExpanded", False)
             if not act.ax(io.set_attr(live.el, "AXValue", want), "ax_set_value"):
                 raise act.fail("ELEMENT_NOT_FOUND", f"no option {value!r}", kind="option_absent")
@@ -923,7 +939,7 @@ def select(ctx: Ctx, ref: str, value: str, timeout_ms: int = 5000) -> dict[str, 
                 ok = act.ax(io.set_attr(item, "AXSelected", True), "choose_option") or act.ax(
                     io.perform(item, "AXPress"), "choose_option"
                 )
-            if raw == "AXComboBox":
+            if is_combo:
                 io.set_attr(live.el, "AXExpanded", False)
             if not ok:
                 raise act.fail("ACTION_NOT_SUPPORTED", f"option {value!r} cannot be chosen", kind="option_inert")
@@ -973,7 +989,11 @@ def scroll(ctx: Ctx, ref: str, direction: str = "down", amount: int = 3, timeout
     act = Act("scroll", ref)
     live = prepare(ctx, ref, act, timeout_ms)
     io, m = _io(), ax()
-    area = live.el if live.entry.raw_role.startswith("AXScrollArea") else _ancestor(m, live.el, "AXScrollArea")
+    area = (
+        live.el
+        if (live.entry.raw_role.startswith("AXScrollArea") or live.node.role is Role.SCROLLAREA)
+        else _ancestor(m, live.el, "AXScrollArea")
+    )
     if ctx.headed:
         _headed_focus(live, act)
         x, y = _center(_read(area) or live.node) if area is not None else _center(live.node)

@@ -60,6 +60,10 @@ def get_collector(platform: Platform) -> Collector:
         from cuop.collectors.macos import MacCollector
 
         return MacCollector()
+    if platform == "windows":
+        from cuop.collectors.windows import WindowsCollector
+
+        return WindowsCollector()
     if platform == "web":
         raise NotImplementedError("web은 --platform이 아니라 observe(url=…) · app=브라우저 이름으로 쓴다 (--browser)")
-    raise NotImplementedError(f"{platform} 수집기는 아직 없음 (windows: 6–8주)")
+    raise NotImplementedError(f"{platform} 수집기는 아직 없음")

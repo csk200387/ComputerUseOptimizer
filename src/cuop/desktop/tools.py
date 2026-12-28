@@ -1,5 +1,6 @@
 """trace show · export, cursor-overlay — 사람이 에이전트의 진행을 보는 명령."""
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,12 @@ def cursor_overlay(ctx: Ctx, action: str) -> dict[str, Any]:
 
 
 SKILLS = Path(__file__).resolve().parent.parent / "skills"
-ALIASES = {"desktop": "cuop", "platform": "cuop-macos", "macos": "cuop-macos"}
+ALIASES = {
+    "desktop": "cuop",
+    "platform": "cuop-windows" if sys.platform == "win32" else "cuop-macos",
+    "macos": "cuop-macos",
+    "windows": "cuop-windows",
+}
 
 
 def skills(ctx: Ctx, action: str = "list", name: str | None = None, reference: str | None = None,

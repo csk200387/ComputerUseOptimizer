@@ -10,6 +10,7 @@ envelope, 인라인 스크린샷은 이미지 블록. `--format text`로 띄우�
 import inspect
 import json
 import os
+import sys
 import threading
 import time
 from collections.abc import AsyncGenerator
@@ -51,6 +52,14 @@ HEADED = frozenset({"click", "double-click", "triple-click", "right-click", "typ
                     "dismiss-all-notifications", "notification-action", "notifications"})  # fmt: skip
 # --toolset core: 자주 쓰는 도구만 짧은 설명 · 자주 쓰는 인자만 스키마에(숨긴 인자도 보내면 동작한다). 도구 정의는
 # 턴마다 다시 읽히는 고정비다(전체 68개 ≈ 5.5k토큰, D14 · D19). 나머지 명령은 desktop_run의 한 줄 목록으로 연다.
+def _press_help(platform: str) -> str:
+    return f"Send a key or shortcut (return, {'ctrl' if platform == 'win32' else 'cmd'}+s) to an app / window."
+
+
+def _run_help(platform: str) -> str:
+    return _RUN.replace("{details}", "cuop-windows" if platform == "win32" else "cuop-macos")
+
+
 CORE: dict[str, tuple[str, tuple[str, ...]]] = {
     "snapshot": ('Read a window as text: one line per element `eN role "name" ="value" [states]`; refs are '
                  "@<snapshot>:eN from the header. goal = words on screen: keep only related elements; root = a ref to "
@@ -67,10 +76,10 @@ CORE: dict[str, tuple[str, tuple[str, ...]]] = {
              "app's focused field).", ("ref_id", "text", "headed", "app")),
     "set_value": ("Replace a field's whole value.", ("ref_id", "value")),
     "select": ("Choose an option by its label in a popup, combo box or list.", ("ref_id", "value", "headed")),
-    "press": ("Send a key or shortcut (return, cmd+s) to an app / window.", ("combo", "app", "window_id", "headed")),
+    "press": (_press_help(sys.platform), ("combo", "app", "window_id", "headed")),
     "screenshot": ("Capture one window as an image (canvases, visual questions).", ("app", "window_id")),
 }  # fmt: skip
-RUN = (
+_RUN = (
     "Run known steps in ONE call, in order, stopping at the first failure: one result line per step, then one diff per "
     'window. steps=[{"command":"click","args":{"ref_id":"@s1:e14"}},…]. Takes every desktop_* tool (same args; also '
     "headed) and: double-click (headed), right-click, focus, clear, check, uncheck, toggle, expand, collapse (ref_id); "
@@ -78,9 +87,10 @@ RUN = (
     "screenshot origin + pixel / scale_factor); get(ref_id, property=value|bounds|states); "
     "wait(ms | text, app | window | element=ref | event); launch(app, activate) only if not running; "
     "focus-window(app | window_id); list-windows(app); "
-    "skills(action=get, name=cuop|cuop-macos). Less common: drag, hover, close-app, resize-window, clipboard-get…; a "
+    "skills(action=get, name=cuop|{details}). Less common: drag, hover, close-app, resize-window, clipboard-get…; a "
     "wrong name or field lists the valid ones."
 )
+RUN = _run_help(sys.platform)
 RUN_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {"steps": {"type": "array", "items": {
@@ -301,7 +311,7 @@ def _slim_props(props: Any) -> Any:
 # 호출 하나를 덜 부르는 것이 관찰 하나를 줄이는 것보다 크다(CODEX_CU_COMPARE: cuop 모델 호출 52–76 · CU 25–32).
 # SKILL.md 'Fewest calls'와 같은 내용.
 _GUIDE = (
-    "Desktop computer use through the macOS accessibility tree. Every model turn re-reads the whole conversation, "
+    "Desktop computer use through the {os} accessibility tree. Every model turn re-reads the whole conversation, "
     "so make as few calls as you can.\n"
     "- Start with one desktop_snapshot{first}; pass goal = words shown on screen for what you need. Refs are "
     "@<snapshot>:eN from the header.\n"
@@ -317,7 +327,7 @@ _GUIDE = (
     "press is for single keys and shortcuts.\n"
     "{opaque}"
     "{panel}"
-    "Full guide: {skills} (macOS details: cuop-macos)."
+    "Full guide: {skills} ({os} details: {details})."
 )
 _OPAQUE_PROFILED = (
     "- Follow any [profile: …] block shown on a snapshot (its procedure and landmarks). For other opaque content "
@@ -329,36 +339,61 @@ _OPAQUE_STATIC = (
     "cell address into the Name Box + return, then headed type the value). Other apps: use the tree.\n"
     "- Word builds its body text only after it has been frontmost once: {front}.\n"
 )
+_OPAQUE_WINDOWS = (  # Office 안내는 macOS 실측이라 Windows에는 싣지 않는다
+    "- Some content is not in the tree (canvases, images). Do not search the tree for it; go straight to keys and at "
+    "most one screenshot. Other apps: use the tree.\n"
+)
 _PANEL_FULL = (
     "- Open/Save panels: press cmd+shift+g, type the full path, press return — once, instead of browsing folders.\n"
 )
-INSTRUCTIONS_FULL = _GUIDE.format(
-    run="",
-    first="",
-    opaque=_OPAQUE_STATIC.format(front="focus_window, then snapshot (allow a few seconds)"),
-    panel=_PANEL_FULL,
-    skills="desktop_skills_get name=cuop",
-)
-INSTRUCTIONS = _GUIDE.format(  # core + text (프로필이 스냅샷에 온디맨드로 붙는다)
-    first=" of the app (assume it runs; launch only if that fails)",
-    opaque=_OPAQUE_PROFILED,
-    panel="- Open/Save panels, in one desktop_run, all headed: press cmd+shift+g, type app=… text=<full path> "
+_PANEL_RUN = (
+    "- Open/Save panels, in one desktop_run, all headed: press cmd+shift+g, type app=… text=<full path> "
     "(no ref), press return, press return (the second one confirms the panel). Never browse folders. If the "
-    "panel already shows the right folder, just press return.\n",
-    run="- Put every sequence you already know in ONE desktop_run, not one call per step: all the buttons of 2 + 5 =, "
-    "type + press return, focus-window + wait + snapshot. Refs you have stay valid between its steps.\n",
-    skills="desktop_run skills action=get name=cuop",
+    "panel already shows the right folder, just press return.\n"
 )
-INSTRUCTIONS_CORE_JSON = _GUIDE.format(  # core + json (프로필이 JSON 봉투에 붙지 않으므로 전역 안내 유지)
-    first=" of the app (assume it runs; launch only if that fails)",
-    opaque=_OPAQUE_STATIC.format(front="one desktop_run of focus-window, wait ms=3000, snapshot"),
-    panel="- Open/Save panels, in one desktop_run, all headed: press cmd+shift+g, type app=… text=<full path> "
-    "(no ref), press return, press return (the second one confirms the panel). Never browse folders. If the "
-    "panel already shows the right folder, just press return.\n",
-    run="- Put every sequence you already know in ONE desktop_run, not one call per step: all the buttons of 2 + 5 =, "
-    "type + press return, focus-window + wait + snapshot. Refs you have stay valid between its steps.\n",
-    skills="desktop_run skills action=get name=cuop",
+_PANEL_FULL_WINDOWS = (
+    "- Open/Save dialogs: press alt+n (File name box), type the full path, press return — once, instead of browsing "
+    "folders.\n"
 )
+_PANEL_RUN_WINDOWS = (
+    "- Open/Save dialogs, in one desktop_run, all headed: press alt+n (File name box), type app=… text=<full path> "
+    "(no ref), press return. Never browse folders.\n"
+)
+
+
+def _instructions(platform: str) -> tuple[str, str, str]:
+    """(full, core + text, core + json) 지시문. macOS 문구는 벤치마크 기준이라 그대로 둔다."""
+    win = platform == "win32"
+    names = {"os": "Windows" if win else "macOS", "details": "cuop-windows" if win else "cuop-macos"}
+    core = {
+        **names,
+        "first": " of the app (assume it runs; launch only if that fails)",
+        "panel": _PANEL_RUN_WINDOWS if win else _PANEL_RUN,
+        "run": "- Put every sequence you already know in ONE desktop_run, not one call per step: all the buttons of "
+        "2 + 5 =, type + press return, focus-window + wait + snapshot. Refs you have stay valid between its steps.\n",
+        "skills": "desktop_run skills action=get name=cuop",
+    }
+
+    def static(front: str) -> str:
+        return _OPAQUE_WINDOWS if win else _OPAQUE_STATIC.format(front=front)
+
+    return (
+        _GUIDE.format(
+            **names,
+            run="",
+            first="",
+            opaque=static("focus_window, then snapshot (allow a few seconds)"),
+            panel=_PANEL_FULL_WINDOWS if win else _PANEL_FULL,
+            skills="desktop_skills_get name=cuop",
+        ),
+        # 프로필이 스냅샷에 온디맨드로 붙는다
+        _GUIDE.format(**core, opaque=_OPAQUE_PROFILED),
+        # 프로필이 JSON 봉투에 붙지 않으므로 전역 안내 유지
+        _GUIDE.format(**core, opaque=static("one desktop_run of focus-window, wait ms=3000, snapshot")),
+    )
+
+
+INSTRUCTIONS_FULL, INSTRUCTIONS, INSTRUCTIONS_CORE_JSON = _instructions(sys.platform)
 # MCP 지시문을 모델에 넣지 않는 클라이언트(실측, INSTRUCTIONS_EXP 1단계) — 첫 snapshot 응답 머리에 한 번 붙인다
 NO_INSTRUCTIONS = frozenset({"codex-mcp-client"})
 

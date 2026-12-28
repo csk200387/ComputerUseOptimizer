@@ -4,10 +4,11 @@ OS 종속 호출은 collectors.ax(macOS)로만 한다(지연 import — 다른 O
 """
 
 import platform
+import sys
 import time
 from dataclasses import dataclass
 from importlib.metadata import version as pkg_version
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from cuop.desktop import present
 from cuop.desktop.errors import Code, CuopError
@@ -35,7 +36,23 @@ APP_OWNED = ("menu", "menubar", "menu-bar-extras", "dock")
 DIALOGS = ("AXDialog", "AXSystemDialog")  # alert surface가 되는 창 subrole
 
 
+def _platform() -> Literal["windows", "macos"]:
+    return "windows" if sys.platform == "win32" else "macos"
+
+
+def _shell_app(m: Any, attr_name: str, default: str) -> str:
+    if hasattr(m, attr_name):
+        return str(getattr(m, attr_name))
+    if getattr(m, "__name__", "") == "cuop.collectors.win_uia":
+        return "explorer.exe"
+    return default
+
+
 def ax() -> Any:
+    if sys.platform == "win32":
+        from cuop.collectors import win_uia as mod
+
+        return mod
     from cuop.collectors import ax as mod
 
     if not mod.trusted():
@@ -208,7 +225,9 @@ def _resolve_target(
         check_process_generation(m, pid, proc_start)
         pstart = proc_start
         if surface == "dock":
-            a = m.app_by_pid(pid) or m.App(pid, app or "Dock", "com.apple.dock", 1, None, None)
+            dock_bid = _shell_app(m, "DOCK_APP", "com.apple.dock")
+            dock_name = "Explorer" if dock_bid == "explorer.exe" else "Dock"
+            a = m.app_by_pid(pid) or m.App(pid, app or dock_name, dock_bid, 1, None, None)
             lst = next(iter(_children_checked(m, m.AXUIElementCreateApplication(pid), "dock children", pid=pid)), None)
             if lst is None:
                 raise CuopError("WINDOW_NOT_FOUND", "the Dock exposes no list")
@@ -218,7 +237,7 @@ def _resolve_target(
         a = m.app_by_pid(owner_pid) or m.App(owner_pid, app or str(owner_pid), None, 0, None, None)
     else:
         if surface == "dock":
-            dock = m.find_app("com.apple.dock")
+            dock = m.find_app(_shell_app(m, "DOCK_APP", "com.apple.dock"))
             dstart = m.process_start(dock.pid) if hasattr(m, "process_start") else None
             lst = next(
                 iter(_children_checked(m, m.AXUIElementCreateApplication(dock.pid), "dock children", pid=dock.pid)),
@@ -228,7 +247,7 @@ def _resolve_target(
                 raise CuopError("WINDOW_NOT_FOUND", "the Dock exposes no list")
             return Target(lst, dock, None, surface, proc_start=dstart)
         if surface == "menu-bar-extras" and app is None:
-            cc = m.find_app("com.apple.controlcenter")
+            cc = m.find_app(_shell_app(m, "EXTRAS_APP", "com.apple.controlcenter"))
             cstart = m.process_start(cc.pid) if hasattr(m, "process_start") else None
             bar = _attr_surface(
                 m, m.AXUIElementCreateApplication(cc.pid), "AXExtrasMenuBar", surface, "no menu bar extras surface"
@@ -720,7 +739,7 @@ def _snapshot_impl(
             and tgt.surface == "window"
             and not snap.is_dialog
         ):
-            pruned = prune(UISnapshot(id=f"@{sid}", platform="macos", app=snap.app, root=shown))
+            pruned = prune(UISnapshot(id=f"@{sid}", platform=_platform(), app=snap.app, root=shown))
             pin_ids, landmarks = resolve_landmarks(profile, tree, {n.id for n in pruned.root.walk()}, refs)
         data["text"] = render(
             ns, snap, shown, ctx.goal, want_diff=diff, inherit=ctx.auto, pin=pin_ids, landmarks=landmarks
@@ -846,7 +865,7 @@ def resolve_ref(ns: Namespace, ref: str) -> tuple[Snapshot, str, RefEntry, Any]:
     non_identifying = (
         entry.inferred_name
         or entry.role in (Role.TEXTBOX.value, Role.COMBOBOX.value, Role.SLIDER.value)
-        or entry.raw_role.split("/", 1)[0] == "AXTextField"
+        or entry.raw_role.split("/", 1)[0] in ("AXTextField", "Edit")
     )
     stable_name = None if non_identifying else entry.name
     key = (entry.raw_role, entry.native_id, stable_name)
@@ -1133,7 +1152,10 @@ def permissions(ctx: Ctx, request: bool = False, guide: bool = False) -> dict[st
             "PLATFORM_NOT_SUPPORTED",
             "cuop never opens permission prompts; grant Accessibility and Screen Recording in System Settings",
         )
-    from cuop.collectors import ax as mod
+    if sys.platform == "win32":
+        mod = ax()
+    else:
+        from cuop.collectors import ax as mod
 
     def st(ok: bool, what: str) -> dict[str, Any]:
         return {"state": "granted"} if ok else {"state": "denied", "suggestion": f"Grant {what} to the launching app"}
@@ -1141,16 +1163,17 @@ def permissions(ctx: Ctx, request: bool = False, guide: bool = False) -> dict[st
     return {
         "accessibility": st(mod.trusted(), "Accessibility"),
         "screen_recording": st(mod.screen_recording(), "Screen Recording"),
-        "automation": {"state": "unknown"},  # cuop는 AppleEvent를 쓰지 않는다 — 읽지도 않는다(agent-desktop과 같은 값)
+        "automation": {"state": "granted" if sys.platform == "win32" else "unknown"},
     }
 
 
 def version(ctx: Ctx) -> dict[str, Any]:
     del ctx
-    arch = {"arm64": "aarch64"}.get(
-        platform.machine(), platform.machine()
+    mach = platform.machine()
+    arch = {"arm64": "aarch64", "amd64": "x86_64", "x86_64": "x86_64"}.get(
+        mach.lower(), mach
     )  # Rust target_arch 이름(agent-desktop과 같게)
-    return {"version": pkg_version("cuop"), "target": arch, "os": "macos"}
+    return {"version": pkg_version("cuop"), "target": arch, "os": _platform()}
 
 
 def status(ctx: Ctx) -> dict[str, Any]:
@@ -1158,7 +1181,7 @@ def status(ctx: Ctx) -> dict[str, Any]:
     latest = ns.latest() or {}
     m = ns.manifest
     return {
-        "platform": "macos",
+        "platform": _platform(),
         "version": pkg_version("cuop"),
         "permissions": permissions(ctx),
         "supported_surfaces": list(SURFACES),

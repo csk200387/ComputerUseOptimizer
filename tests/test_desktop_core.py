@@ -1,5 +1,6 @@
 """desktop CLI 코어(OS 무관) — envelope · ref · 저장소 · 표시 변환 · 인자 파싱."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -131,7 +132,7 @@ def test_cli_parse_error_is_an_envelope_with_exit_2(monkeypatch: pytest.MonkeyPa
 
 def test_global_flags_anywhere() -> None:
     env, code = cli.run(["version", "--session", "abc"])
-    assert code == 0 and env["data"]["os"] == "macos"
+    assert code == 0 and env["data"]["os"] == ("windows" if sys.platform == "win32" else "macos")
     env, code = cli.run(["--format", "text", "version"])
     assert code == 0
 

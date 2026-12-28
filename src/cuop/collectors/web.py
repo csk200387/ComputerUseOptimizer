@@ -11,6 +11,7 @@ import asyncio
 import base64
 import itertools
 import struct
+import sys
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, cast
 
@@ -23,10 +24,31 @@ CONNECT_TIMEOUT = 60  # 초 — 사용자가 브라우저의 허용 창을 누�
 SETTLE = 0.3  # 액션 후 페이지가 반응할 시간(초) — ponytail: 고정 대기, 느린 페이지는 DOM 변화 대기로
 CAPTURE_TIMEOUT = 10  # 초 — 그리지 않는 탭(백그라운드)이면 캡처가 끝나지 않는다
 APPS = {  # 채널 → (macOS 번들 ID, app 인자로 이 브라우저를 가리키는 이름 — 소문자)
-    "msedge": ("com.microsoft.edgemac", {"msedge", "edge", "microsoft edge", "com.microsoft.edgemac"}),
-    "chrome": ("com.google.Chrome", {"chrome", "google chrome", "com.google.chrome"}),
+    "msedge": (
+        "com.microsoft.edgemac",
+        {"msedge", "msedge.exe", "edge", "microsoft edge", "com.microsoft.edgemac"},
+    ),
+    "chrome": (
+        "com.google.Chrome",
+        {"chrome", "chrome.exe", "google chrome", "com.google.chrome"},
+    ),
     # 하네스 전용: 서버가 새 프로필로 직접 띄우는 Playwright Chromium (`playwright install chromium`)
-    "launch": ("com.google.chrome.for.testing", {"chrome for testing", "google chrome for testing", "chromium"}),
+    "launch": (
+        "com.google.chrome.for.testing",
+        {
+            "chrome for testing",
+            "google chrome for testing",
+            "chromium",
+            "chromium.exe",
+            "chrome.exe",
+            "com.google.chrome.for.testing",
+        },
+    ),
+}
+WIN_APPS = {  # Windows OS 수집기(win_uia)가 브라우저 창을 찾을 실행 파일 이름
+    "msedge": "msedge.exe",
+    "chrome": "chrome.exe",
+    "launch": "chrome.exe",
 }
 
 ROLES = {
@@ -193,11 +215,16 @@ class WebCollector:
     → 스냅샷이 바뀌어도 같은 ID. 페이지를 이동하면 노드가 모두 새로 만들어져 새 ID."""
 
     def __init__(
-        self, channel: str = "msedge", front_title: Callable[[str], Awaitable[str | None]] | None = None
+        self,
+        channel: str = "msedge",
+        front_title: Callable[[str], Awaitable[str | None]] | None = None,
+        *,
+        headless: bool = False,
     ) -> None:
-        """front_title: 앱(번들 ID)의 맨 앞 창 제목을 돌려주는 OS 수집기 함수 — 보이는 탭을 고르는 데 쓴다."""
+        """front_title: 앱(macOS 번들 ID · Windows exe)의 맨 앞 창 제목을 돌려주는 OS 수집기 함수."""
         self._channel = channel
         self._front_title = front_title
+        self._headless = headless
         self._targets: CDPSession | None = None  # 브라우저 수준 세션 (탭 목록)
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
@@ -215,18 +242,25 @@ class WebCollector:
         self._unit = 1.0  # 마지막 DOMSnapshot의 기기 배율 (`unit`)
 
     def handles(self, app: str) -> bool:
-        return app.lower() in APPS.get(self._channel, ("", {self._channel}))[1]
+        low = app.strip().lower()
+        names = APPS.get(self._channel, ("", {self._channel.lower()}))[1]
+        if low in names:
+            return True
+        base = low.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+        return base in names
 
     @property
     def os_app(self) -> str:
-        """OS 수집기가 이 브라우저 창을 찾을 이름(번들 ID) — 비교군 ①은 웹도 화면 픽셀로 본다."""
+        """OS 수집기가 이 브라우저 창을 찾을 이름(macOS: 번들 ID, Windows: 실행 파일 이름)."""
+        if sys.platform == "win32":
+            return WIN_APPS.get(self._channel, self._channel)
         return APPS.get(self._channel, (self._channel, set()))[0]
 
     async def _connect(self) -> Browser:
         if self._browser is None or not self._browser.is_connected():
             self._pw = self._pw or await async_playwright().start()
             if self._channel == "launch":  # 하네스 전용 — 허용 창 없음, 사용자 브라우저 · 프로필과 분리
-                self._browser = await self._pw.chromium.launch(headless=False)
+                self._browser = await self._pw.chromium.launch(headless=self._headless)
                 self._targets = await self._browser.new_browser_cdp_session()
                 return self._browser
             try:  # Playwright의 timeout은 허용 대기를 끊지 못한다(스파이크에서 2분 넘게 멈춤)
@@ -255,8 +289,7 @@ class WebCollector:
         if (self._fresh or not self._front_title) and self._page in pages:
             self._fresh = False
             return self._page  # 방금 url로 연 탭 · 창 제목을 알 수 없는 환경(OS 수집기 없음)이면 마지막으로 본 탭
-        bundle = APPS.get(self._channel, (self._channel, set()))[0]
-        title = await self._front_title(bundle) if self._front_title else None
+        title = await self._front_title(self.os_app) if self._front_title else None
         if title and self._targets:
             infos = (await _send(self._targets, "Target.getTargets"))["targetInfos"]
             urls = {t["url"] for t in infos if t["type"] == "page" and t["title"] and t["title"] in title}
@@ -279,11 +312,14 @@ class WebCollector:
             if not page.is_closed():
                 await page.close()
         self._opened.clear()
+        self._cdp = {p: s for p, s in self._cdp.items() if not p.is_closed()}
         self._reset()
 
     async def close(self) -> None:
-        """reset() 후 연결을 끊는다 — 브라우저와 사용자 탭은 그대로."""
+        """reset() 후 연결을 끊는다 — launch 브라우저만 닫고 사용자 브라우저와 탭은 그대로."""
         await self.reset()
+        if self._channel == "launch" and self._browser and self._browser.is_connected():
+            await self._browser.close()
         if self._pw:
             await self._pw.stop()
         self._pw = self._browser = self._targets = None

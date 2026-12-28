@@ -11,7 +11,7 @@ from mcp import Client
 from mcp.types import ImageContent, TextContent
 
 from cuop.desktop import actions as A
-from cuop.desktop import cli, mcp, text
+from cuop.desktop import cli, mcp, store, text
 from cuop.desktop import commands as C
 from cuop.desktop.errors import CuopError
 from cuop.schema import Role, UIElementNode
@@ -40,8 +40,6 @@ class World:
 
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
-    from cuop.collectors import ax as real
-
     monkeypatch.setenv("CUOP_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CUOP_OVERLAY", "0")
     monkeypatch.setenv("CUOP_STEP_LOG", str(tmp_path / "steps.jsonl"))
@@ -60,7 +58,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
         return next(app(p) for p, (n, _) in APPS.items() if n == name)
 
     def allowed(pid: int) -> None:
-        real.allowed_bundle(APPS[pid][1])  # 실제 허용 목록 검사
+        store.allowed_bundle(APPS[pid][1])  # 실제 허용 목록 검사
 
     def read_tree(el: int, **_: Any) -> Any:
         return w.tree(el)

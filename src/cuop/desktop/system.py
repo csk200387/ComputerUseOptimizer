@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import socket
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -15,12 +16,20 @@ from cuop.desktop.errors import CuopError
 
 
 def _sys() -> Any:
+    if sys.platform == "win32":
+        from cuop.collectors import win_system
+
+        return win_system
     from cuop.collectors import ax_system
 
     return ax_system
 
 
 def _io() -> Any:
+    if sys.platform == "win32":
+        from cuop.collectors import win_actions
+
+        return win_actions
     from cuop.collectors import ax_actions
 
     return ax_actions
@@ -546,11 +555,17 @@ def list_surfaces(ctx: Ctx, app: str) -> dict[str, Any]:
 
 
 def open_system_surface(ctx: Ctx, surface: str) -> dict[str, Any]:
-    """macOS의 dock · menu-bar-extras는 늘 화면에 있다 → 아무것도 띄우지 않고 그대로 돌려준다."""
+    """macOS의 dock · menu-bar-extras / Windows의 taskbar · system-tray는 늘 화면에 있다."""
     del ctx
-    if surface not in ("dock", "menu-bar-extras"):
-        details = {"supported_surfaces": ["dock", "menu-bar-extras"], "requested_surface": surface}
-        raise CuopError("INVALID_ARGS", f"{surface!r} is not a macOS shell surface", details=details)
+    supported = (
+        ("dock", "menu-bar-extras", "taskbar", "system-tray")
+        if sys.platform == "win32"
+        else ("dock", "menu-bar-extras")
+    )
+    if surface not in supported:
+        details = {"supported_surfaces": list(supported), "requested_surface": surface}
+        os_label = "Windows" if sys.platform == "win32" else "macOS"
+        raise CuopError("INVALID_ARGS", f"{surface!r} is not a {os_label} shell surface", details=details)
     return {"surface": surface}
 
 

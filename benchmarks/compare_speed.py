@@ -827,6 +827,7 @@ def _read_textedit_doc(path: Path) -> tuple[str, bool]:
         # 2) 순수 Python RTF 폴백(단위 테스트용)
         s = raw.decode("utf-8", errors="ignore")
         styled = (r"\b" in s or "Bold" in s) and (r"\fs36" in s)
+        s = re.sub(r"\\u(-?\d+)\??", lambda m: chr(int(m.group(1)) & 0xFFFF), s)
         plain = re.sub(r"\\[a-z]+\d*\s?|[{}]", "", s)
         return unicodedata.normalize("NFC", plain), styled
     return unicodedata.normalize("NFC", raw.decode("utf-8", errors="replace")), False

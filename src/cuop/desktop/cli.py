@@ -265,6 +265,69 @@ def _result_point(env: dict[str, Any]) -> dict[str, float] | None:
     return None
 
 
+def _bounds_dict(raw: Any) -> dict[str, float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        bmap: dict[str, Any] = raw  # pyright: ignore[reportUnknownVariableType]
+        x, y = bmap.get("x"), bmap.get("y")
+        w = bmap.get("width", bmap.get("w"))
+        h = bmap.get("height", bmap.get("h"))
+    else:
+        x = getattr(raw, "x", None)
+        y = getattr(raw, "y", None)
+        w = getattr(raw, "w", None)
+        if w is None:
+            w = getattr(raw, "width", None)
+        h = getattr(raw, "h", None)
+        if h is None:
+            h = getattr(raw, "height", None)
+    if (
+        isinstance(x, (int, float))
+        and not isinstance(x, bool)
+        and isinstance(y, (int, float))
+        and not isinstance(y, bool)
+        and isinstance(w, (int, float))
+        and not isinstance(w, bool)
+        and isinstance(h, (int, float))
+        and not isinstance(h, bool)
+    ):
+        return {"x": float(x), "y": float(y), "width": float(w), "height": float(h)}
+    return None
+
+
+def _live_bounds(ns: Any, ref: str) -> dict[str, float] | None:
+    """HUD가 켜졌을 때만 ref의 현재 bounds를 짧게 다시 읽는다. 실패하면 저장된 entry.bounds로 폴백."""
+    try:
+        _, _, entry, el = C.resolve_ref(ns, ref)
+        try:
+            node, _ = C.ax().read_tree(el, max_depth=0, timeout_ms=250)
+            if (live := _bounds_dict(getattr(node, "bounds", None))) is not None:
+                return live
+        except Exception:  # noqa: BLE001
+            pass
+        return _bounds_dict(entry.bounds)
+    except Exception:  # noqa: BLE001 — 권한 · 모의 테스트 · 죽은 요소 등은 저장된 bounds로 폴백
+        try:
+            _, _, entry = ns.resolve(ref)
+            return _bounds_dict(entry.bounds)
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def _result_bounds(env: dict[str, Any]) -> dict[str, float] | None:
+    data: Any = env.get("data")
+    if not isinstance(data, dict):
+        return None
+    data_map: dict[str, Any] = data  # pyright: ignore[reportUnknownVariableType]
+    target: Any = data_map.get("target")
+    tmap: dict[str, Any] | None = target if isinstance(target, dict) else None  # pyright: ignore[reportUnknownVariableType]
+    for cand in (tmap.get("bounds") if tmap is not None else None, data_map.get("bounds")):
+        if (b := _bounds_dict(cand)) is not None:
+            return b
+    return None
+
+
 def observed(name: str, ctx: C.Ctx, args: dict[str, Any], g: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """dispatch + 사람이 보는 진행 표시(HUD 이벤트)와 세션 trace 한 줄. 표시 · 기록 실패는 명령 결과를 바꾸지 않는다."""
     if name in QUIET:
@@ -322,15 +385,25 @@ def observed(name: str, ctx: C.Ctx, args: dict[str, Any], g: dict[str, Any]) -> 
     env: dict[str, Any] | None = None
     try:
         if event is not None:
-            hud.send({**event, "phase": "start", "bounds": target.get("bounds"), "point": point})
+            start_bounds = (_live_bounds(ns, str(ref)) if ref else None) or target.get("bounds")
+            hud.send({**event, "phase": "start", "bounds": start_bounds, "point": point})
         env, code = dispatch(name, ctx, args, g)
     finally:
         if event is not None:
             err: dict[str, Any] = (env.get("error") or {}) if env is not None else {"code": "INTERNAL"}
             end_point = point or (_result_point(env) if env is not None else None)
-            hud.send({**event, "phase": "end", "ok": env["ok"] if env is not None else False,
-                      "code": err.get("code"), "point": end_point, "ms": round((time.time() - started) * 1000)},
-                     spawn=False)  # fmt: skip
+            end_bounds = _result_bounds(env) if env is not None else None
+            end_msg: dict[str, Any] = {
+                **event,
+                "phase": "end",
+                "ok": env["ok"] if env is not None else False,
+                "code": err.get("code"),
+                "point": end_point,
+                "ms": round((time.time() - started) * 1000),
+            }
+            if end_bounds is not None:
+                end_msg["bounds"] = end_bounds
+            hud.send(end_msg, spawn=False)
     assert env is not None
     if path is not None:
         try:
@@ -449,7 +522,7 @@ def _menu_command(ctx: C.Ctx, args: dict[str, Any]) -> bool:
     except CuopError:
         return False
     m = C.ax()
-    return entry.raw_role.startswith("AXMenuItem") and not any(
+    return (entry.raw_role.startswith("AXMenuItem") or entry.role == "menuitem") and not any(
         m.attr(c, "AXRole") == "AXMenu" for c in m.attr(el, "AXChildren") or ()
     )
 
