@@ -671,3 +671,84 @@ def test_cli_parse_args_prompts_and_local_pages_server(tmp_path: Path) -> None:
         assert latest is not None and latest["rows"][0]["po"] == "PO-2612-03"
     finally:
         srv.stop()
+
+
+def test_live_progress_logging_fsync_state_and_markdown(tmp_path: Path) -> None:
+    slot = {"scenario": "s1", "run": 1, "harness": "codex_cu", "index": 1, "total": 50}
+    wsb.append_progress(tmp_path, "setup", "launching Word + Chrome", slot=slot)
+    wsb.append_progress(tmp_path, "running", "heartbeat turns=3 tools=2", slot=slot)
+    log_text = (tmp_path / "progress.log").read_text(encoding="utf-8")
+    assert "[setup] [1/50 S1 r1 codex_cu] launching Word + Chrome" in log_text
+    assert "[running] [1/50 S1 r1 codex_cu] heartbeat turns=3 tools=2" in log_text
+
+    runs_log = tmp_path / "runs.jsonl"
+    r1 = {
+        "scenario": "s1",
+        "harness": "codex_cu",
+        "run": 1,
+        "valid": True,
+        "ok": True,
+        "score": 6,
+        "max_score": 6,
+        "elapsed_s": 140.0,
+        "turns": 30,
+        "tool_calls": 28,
+        "images": 12,
+        "input_tokens": 900_000,
+        "cost_usd": 0.21,
+        "timestamp": "2026-12-28T10:15:00",
+        "error": None,
+    }
+    r2 = {
+        "scenario": "s1",
+        "harness": "cuop",
+        "run": 1,
+        "valid": True,
+        "ok": True,
+        "score": 6,
+        "max_score": 6,
+        "elapsed_s": 70.0,
+        "turns": 15,
+        "tool_calls": 14,
+        "images": 1,
+        "input_tokens": 300_000,
+        "cost_usd": 0.08,
+        "timestamp": "2026-12-28T10:17:00",
+        "error": None,
+    }
+    wsb.append_run_record(runs_log, r1)
+    wsb.append_run_record(runs_log, r2)
+    loaded = wsb.load_runs(runs_log)
+    assert len(loaded) == 2
+
+    wsb.write_state(
+        tmp_path,
+        {
+            "status": "running",
+            "phase": "completed_run",
+            "completed": 2,
+            "total": 50,
+            "current_slot": {"scenario": "s1", "run": 1, "harness": "cuop", "index": 2, "total": 50},
+            "last_result": wsb._compact_result(r2),
+            "rate_limit": None,
+        },
+    )
+    st = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert st["completed"] == 2 and st["total"] == 50 and st["phase"] == "completed_run"
+    assert st["last_result"]["harness"] == "cuop" and st["last_result"]["ok"] is True
+
+    md_path = wsb.write_live_progress(
+        tmp_path,
+        loaded,
+        total_slots=50,
+        scenarios=["s1", "s2", "s3", "s4", "s5"],
+        current_slot={"scenario": "s1", "run": 2, "harness": "cuop", "index": 3, "total": 50},
+        phase="running",
+    )
+    md = md_path.read_text(encoding="utf-8")
+    assert "2/50 (4.0%)" in md
+    assert "2.00x" in md
+    assert "## Chronological Run Log" in md
+    assert "| 1 | 2026-12-28T10:15:00 | S1 | 1 | codex_cu | PASS | 6/6 |" in md
+    assert "| 2 | 2026-12-28T10:17:00 | S1 | 1 | cuop | PASS | 6/6 |" in md
+

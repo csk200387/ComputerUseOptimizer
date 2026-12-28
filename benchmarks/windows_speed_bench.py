@@ -751,13 +751,82 @@ def read_rate_limits(timeout_s: float = 25.0, *, codex_bin: str | None = None) -
     return None
 
 
+def _atomic_write_text(target: Path, text: str) -> None:
+    """Atomically write UTF-8 text with flush + fsync so progress files are never truncated."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, target)
+
+
 def write_state(out_dir: Path, payload: dict[str, Any]) -> None:
     """Atomically write benchmark state checkpoint (`state.json`) to `out_dir`."""
+    _atomic_write_text(out_dir / "state.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _format_slot_tag(slot: dict[str, Any] | None) -> str:
+    if not slot:
+        return "-"
+    scen = str(slot.get("scenario") or "?").upper()
+    run_n = slot.get("run", "?")
+    harness = slot.get("harness", "?")
+    idx = slot.get("index")
+    tot = slot.get("total")
+    prefix = f"{idx}/{tot} " if idx is not None and tot is not None else ""
+    return f"{prefix}{scen} r{run_n} {harness}"
+
+
+def append_progress(
+    out_dir: Path,
+    phase: str,
+    message: str,
+    *,
+    slot: dict[str, Any] | None = None,
+    now_fn: Callable[[], float] = time.time,
+) -> None:
+    """Append a timestamped, immediately flushed + fsynced line to `<out-dir>/progress.log`."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    state_file = out_dir / "state.json"
-    tmp = state_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, state_file)
+    ts = datetime.fromtimestamp(now_fn()).strftime("%Y-%m-%d %H:%M:%S")
+    slot_tag = _format_slot_tag(slot)
+    line = f"[{ts}] [{phase}] [{slot_tag}] {message}\n"
+    log_path = out_dir / "progress.log"
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def append_run_record(runs_log: Path, row: dict[str, Any]) -> None:
+    """Append one JSONL record to `runs.jsonl` and flush + fsync immediately."""
+    runs_log.parent.mkdir(parents=True, exist_ok=True)
+    with runs_log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _compact_result(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not row:
+        return None
+    return {
+        "scenario": row.get("scenario"),
+        "run": row.get("run"),
+        "harness": row.get("harness"),
+        "ok": row.get("ok"),
+        "score": row.get("score"),
+        "max_score": row.get("max_score", 6),
+        "elapsed_s": row.get("elapsed_s"),
+        "turns": row.get("turns"),
+        "tool_calls": row.get("tool_calls"),
+        "images": row.get("images"),
+        "input_tokens": row.get("input_tokens"),
+        "cost_usd": row.get("cost_usd"),
+        "valid": row.get("valid"),
+        "error": row.get("error"),
+    }
 
 
 def wait_for_limit_reset(
@@ -765,6 +834,9 @@ def wait_for_limit_reset(
     *,
     pending_slot: dict[str, Any],
     out_dir: Path = DEFAULT_OUT_DIR,
+    completed_count: int = 0,
+    total_count: int = 0,
+    last_result: dict[str, Any] | None = None,
     buffer_sec: int = 60,
     poll_sec: int = 300,
     max_wait_hours: float = 6.0,
@@ -793,16 +865,30 @@ def wait_for_limit_reset(
         wait_sec = target_ts - now
         if wait_sec > max_wait_hours * 3600 and not allow_long_wait:
             resume_iso = datetime.fromtimestamp(target_ts).isoformat(timespec="seconds")
+            rl_meta = {**asdict(info), "resume_at": resume_iso, "wait_seconds": round(wait_sec, 1)}
             write_state(
                 out_dir,
                 {
                     "status": "paused_long_limit",
+                    "phase": "waiting_rate_limit",
                     "updated": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                    "completed": completed_count,
+                    "total": total_count,
+                    "current_slot": pending_slot,
                     "pending_slot": pending_slot,
+                    "last_result": _compact_result(last_result),
+                    "rate_limit": rl_meta,
                     "resume_at": resume_iso,
                     "wait_seconds": round(wait_sec, 1),
                     "limit": asdict(info),
                 },
+            )
+            append_progress(
+                out_dir,
+                "waiting_rate_limit",
+                f"paused long limit: wait={wait_sec / 3600:.2f}h > {max_wait_hours:.1f}h (resume_at={resume_iso})",
+                slot=pending_slot,
+                now_fn=now_fn,
             )
             print(
                 f"[LIMIT-PAUSE] Wait {wait_sec / 3600:.2f}h > max {max_wait_hours:.1f}h "
@@ -815,16 +901,31 @@ def wait_for_limit_reset(
         wait_sec = float(poll_sec)
 
     resume_iso = datetime.fromtimestamp(target_ts).isoformat(timespec="seconds")
+    rl_meta = {**asdict(info), "resume_at": resume_iso, "wait_seconds": round(wait_sec, 1)}
     write_state(
         out_dir,
         {
             "status": "waiting_limit",
+            "phase": "waiting_rate_limit",
             "updated": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+            "completed": completed_count,
+            "total": total_count,
+            "current_slot": pending_slot,
             "pending_slot": pending_slot,
+            "last_result": _compact_result(last_result),
+            "rate_limit": rl_meta,
             "resume_at": resume_iso,
             "wait_seconds": round(wait_sec, 1),
             "limit": asdict(info),
         },
+    )
+    append_progress(
+        out_dir,
+        "waiting_rate_limit",
+        f"{info.reason} (used={info.used_percent}%, window={info.window_mins}m) — "
+        f"sleeping {wait_sec / 60:.1f}m until {resume_iso}",
+        slot=pending_slot,
+        now_fn=now_fn,
     )
     print(
         f"[LIMIT-WAIT] {info.reason} detected (used={info.used_percent}%, window={info.window_mins}m). "
@@ -842,6 +943,13 @@ def wait_for_limit_reset(
         cur = now_fn()
         if cur - last_log >= 300.0 and target_ts - cur > 30.0:
             last_log = cur
+            append_progress(
+                out_dir,
+                "waiting_rate_limit",
+                f"{(target_ts - cur) / 60:.1f}m remaining (resume_at={resume_iso})",
+                slot=pending_slot,
+                now_fn=now_fn,
+            )
             print(f"[LIMIT-WAIT] {(target_ts - cur) / 60:.1f}m remaining (resume at {resume_iso})", flush=True)
 
     for attempt in range(5):
@@ -851,6 +959,13 @@ def wait_for_limit_reset(
         still = snapshot_limit(snap, threshold=98)
         if not still.is_limit:
             break
+        append_progress(
+            out_dir,
+            "waiting_rate_limit",
+            f"reset not yet reflected ({attempt + 1}/5, used={still.used_percent}%) — waiting 60s",
+            slot=pending_slot,
+            now_fn=now_fn,
+        )
         print(
             f"[LIMIT-WAIT] Reset not yet reflected ({attempt + 1}/5, used={still.used_percent}%) — waiting 60s",
             flush=True,
@@ -861,10 +976,17 @@ def wait_for_limit_reset(
         out_dir,
         {
             "status": "resuming",
+            "phase": "resuming",
             "updated": datetime.fromtimestamp(now_fn()).isoformat(timespec="seconds"),
+            "completed": completed_count,
+            "total": total_count,
+            "current_slot": pending_slot,
             "pending_slot": pending_slot,
+            "last_result": _compact_result(last_result),
+            "rate_limit": None,
         },
     )
+    append_progress(out_dir, "resuming", "rate limit cleared; resuming slot", slot=pending_slot, now_fn=now_fn)
     print(f"[LIMIT-RESUME] Resuming {pending_slot}.", flush=True)
     return True
 
@@ -1836,6 +1958,7 @@ def _run_codex_session(
     effort: str,
     timeout_s: int,
     consents: list[dict[str, Any]],
+    on_heartbeat: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, dict[str, Any] | None]:
     """Run one `codex app-server` thread/turn and collect normalized JSONL events + rate limits."""
     events: list[dict[str, Any]] = []
@@ -1844,6 +1967,9 @@ def _run_codex_session(
     error: str | None = None
     done = False
     timed_out = False
+    t_start = time.monotonic()
+    tool_count = 0
+    last_tool: str | None = None
 
     with (
         tempfile.TemporaryDirectory(prefix="cuop-win-codex-cwd-") as cwd,
@@ -1958,9 +2084,32 @@ def _run_codex_session(
                     item = dict(params.get("item") or {})
                     item["type"] = _snake(str(item.get("type") or ""))
                     events.append({"type": "item.completed", "item": item})
+                    if item["type"] == "mcp_tool_call":
+                        tool_count += 1
+                        last_tool = f"{item.get('server')}.{item.get('tool')}"
+                        if on_heartbeat is not None:
+                            on_heartbeat(
+                                {
+                                    "turns": calls,
+                                    "tool_calls": tool_count,
+                                    "last_tool": last_tool,
+                                    "elapsed_s": round(time.monotonic() - t_start, 1),
+                                    "input_tokens": int(usage.get("inputTokens") or usage.get("input_tokens") or 0),
+                                }
+                            )
                 elif meth == "thread/tokenUsage/updated":
                     usage = (params.get("tokenUsage") or {}).get("total") or usage
                     calls += 1
+                    if on_heartbeat is not None:
+                        on_heartbeat(
+                            {
+                                "turns": calls,
+                                "tool_calls": tool_count,
+                                "last_tool": last_tool,
+                                "elapsed_s": round(time.monotonic() - t_start, 1),
+                                "input_tokens": int(usage.get("inputTokens") or usage.get("input_tokens") or 0),
+                            }
+                        )
                 elif (
                     meth == "turn/completed" and turn_id is not None and (params.get("turn") or {}).get("id") == turn_id
                 ):
@@ -2172,6 +2321,7 @@ def run_one(
     codex_cu_runtime: CodexCuRuntime | None = None,
     timeout_s: int | None = None,
     overlay: bool = False,
+    on_phase: Callable[[str, str, dict[str, Any] | None], None] | None = None,
 ) -> tuple[dict[str, Any], RateLimitInfo]:
     """Execute one isolated Windows benchmark run and return (jsonl_row, rate_limit_info)."""
     if sys.platform != "win32":
@@ -2286,6 +2436,11 @@ def run_one(
             time.sleep(0.5)
 
         try:
+            def _emit(phase: str, msg: str, extra: dict[str, Any] | None = None) -> None:
+                if on_phase is not None:
+                    on_phase(phase, msg, extra)
+
+            _emit("setup", f"launching apps for {scenario_id.upper()} ({', '.join(spec.allow_apps)})", None)
             try:
                 if scenario_id == "s1":
                     doc_path = make_empty_docx(work_dir / f"s1-{run_id}.docx")
@@ -2399,6 +2554,17 @@ def run_one(
                 )
 
             consents: list[dict[str, Any]] = []
+            _emit("running", f"starting codex app-server ({model}/{effort})", None)
+
+            def _hb(info: dict[str, Any]) -> None:
+                tool_s = info.get("last_tool") or "-"
+                _emit(
+                    "running",
+                    f"heartbeat turns={info['turns']} tools={info['tool_calls']} "
+                    f"in_tok={info['input_tokens']:,} elapsed={info['elapsed_s']:.1f}s last={tool_s}",
+                    info,
+                )
+
             t0 = time.monotonic()
             events, error, latest_rl = _run_codex_session(
                 cmd,
@@ -2408,6 +2574,7 @@ def run_one(
                 effort=effort,
                 timeout_s=effective_timeout,
                 consents=consents,
+                on_heartbeat=_hb,
             )
             elapsed_s = round(time.monotonic() - t0, 1)
 
@@ -2440,6 +2607,7 @@ def run_one(
                 )
 
             # Close Office/Notepad cleanly before grading so Windows file locks are released.
+            _emit("grading", f"agent finished in {elapsed_s:.1f}s; closing locked docs & grading", None)
             if scenario_id in ("s1", "s2", "s4", "s5"):
                 _close_office_and_notepad_before_grade()
 
@@ -2493,6 +2661,8 @@ def run_one(
                 RateLimitInfo(),
             )
         finally:
+            if on_phase is not None:
+                on_phase("teardown", "terminating owned target app PIDs", None)
             if owned_by_bundle.get("notepad.exe"):
                 _close_notepad_tab_safely(work_dir / "close-home")
             for bundle in list(spec.check_bundles):
@@ -2656,6 +2826,90 @@ def format_summary_table(
     return "\n".join(lines)
 
 
+def format_live_progress_md(
+    rows: Sequence[dict[str, Any]],
+    *,
+    total_slots: int,
+    scenarios: Sequence[str] | None = None,
+    current_slot: dict[str, Any] | None = None,
+    phase: str = "running",
+    rate_limit: dict[str, Any] | None = None,
+    updated: str | None = None,
+) -> str:
+    """Render live Markdown dashboard (`LIVE_PROGRESS.md`) with progress bar, comparison & per-run log."""
+    ts = updated or datetime.now().isoformat(timespec="seconds")
+    done_count = len(completed_slots(rows))
+    tot = max(total_slots, done_count, 1)
+    pct = (done_count / tot) * 100.0
+    filled = min(20, int(round((done_count / tot) * 20)))
+    bar = "#" * filled + "-" * (20 - filled)
+
+    lines = [
+        "# Windows Speed Benchmark — Live Progress",
+        "",
+        f"- **Updated**: `{ts}`",
+        f"- **Progress**: `[{bar}] {done_count}/{total_slots} ({pct:.1f}%)`",
+        f"- **Phase**: `{phase}`",
+    ]
+    if current_slot:
+        lines.append(f"- **Current Slot**: `{_format_slot_tag(current_slot)}`")
+    if rate_limit:
+        lines.append(
+            f"- **Rate Limit**: `{rate_limit.get('reason')}` "
+            f"(resume_at=`{rate_limit.get('resume_at')}`, used=`{rate_limit.get('used_percent')}%`)"
+        )
+    lines.extend(
+        [
+            "",
+            "## Scenario Comparison (`codex_cu` vs `cuop`)",
+            "",
+            format_summary_table(rows, scenarios),
+            "",
+            "## Chronological Run Log",
+            "",
+            "| # | Timestamp | Scenario | Run | Harness | Result | Score | Elapsed s | Turns | Tools | "
+            "Images | Input Tok | Cost USD | Valid | Error |",
+            "|---:|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
+        ]
+    )
+    for i, r in enumerate(rows, start=1):
+        res_s = "LIMIT" if r.get("rate_limited") else ("PASS" if r.get("ok") else "FAIL")
+        score_s = f"{r.get('score', 0)}/{r.get('max_score', 6)}"
+        err_s = str(r.get("error") or "-").replace("|", "/").replace("\n", " ")[:80]
+        lines.append(
+            f"| {i} | {r.get('timestamp', '-')} | {str(r.get('scenario', '-')).upper()} | {r.get('run', '-')} | "
+            f"{r.get('harness', '-')} | {res_s} | {score_s} | {float(r.get('elapsed_s') or 0):.1f} | "
+            f"{int(r.get('turns') or 0)} | {int(r.get('tool_calls') or 0)} | {int(r.get('images') or 0)} | "
+            f"{int(r.get('input_tokens') or 0):,} | ${float(r.get('cost_usd') or 0):.4f} | "
+            f"{'yes' if r.get('valid') else 'no'} | {err_s} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def write_live_progress(
+    out_dir: Path,
+    rows: Sequence[dict[str, Any]],
+    *,
+    total_slots: int,
+    scenarios: Sequence[str] | None = None,
+    current_slot: dict[str, Any] | None = None,
+    phase: str = "running",
+    rate_limit: dict[str, Any] | None = None,
+) -> Path:
+    """Atomically write `<out-dir>/LIVE_PROGRESS.md` with flush + fsync."""
+    target = out_dir / "LIVE_PROGRESS.md"
+    content = format_live_progress_md(
+        rows,
+        total_slots=total_slots,
+        scenarios=scenarios,
+        current_slot=current_slot,
+        phase=phase,
+        rate_limit=rate_limit,
+    )
+    _atomic_write_text(target, content)
+    return target
+
+
 # =============================================================================
 # 10. CLI Entrypoint & Batch Runner
 # =============================================================================
@@ -2757,15 +3011,32 @@ def run_batch(args: argparse.Namespace) -> int:
             return 2
 
     schedule = build_schedule(args.scenario_list, args.harness_list, args.runs)
-    done = completed_slots(load_runs(runs_log)) if args.resume else set()
+    total_slots = len(schedule)
+    existing_rows = load_runs(runs_log)
+    done = completed_slots(existing_rows) if args.resume else set()
     pending = [slot for slot in schedule if slot not in done]
+    last_row: dict[str, Any] | None = existing_rows[-1] if existing_rows else None
     print(
-        f"Scheduled {len(schedule)} slot(s): {len(schedule) - len(pending)} skipped (--resume), "
+        f"Scheduled {total_slots} slot(s): {total_slots - len(pending)} skipped (--resume), "
         f"{len(pending)} pending.",
         flush=True,
     )
+    append_progress(
+        out_dir,
+        "batch_start",
+        f"scheduled={total_slots} skipped={total_slots - len(pending)} pending={len(pending)} "
+        f"model={args.model} effort={args.effort}",
+    )
+    write_live_progress(
+        out_dir,
+        existing_rows,
+        total_slots=total_slots,
+        scenarios=args.scenario_list,
+        current_slot=None,
+        phase="completed" if not pending else "starting",
+    )
     if not pending:
-        print("\n" + format_summary_table(load_runs(runs_log), args.scenario_list), flush=True)
+        print("\n" + format_summary_table(existing_rows, args.scenario_list), flush=True)
         return 0
 
     http_srv = LocalPagesServer(PAGES_DIR)
@@ -2774,12 +3045,14 @@ def run_batch(args: argparse.Namespace) -> int:
         idx = 0
         while idx < len(pending):
             scenario_id, run_idx, harness = pending[idx]
+            all_rows = load_runs(runs_log)
+            completed_n = len(completed_slots(all_rows))
             slot_meta = {
                 "scenario": scenario_id,
                 "run": run_idx,
                 "harness": harness,
-                "index": idx + 1,
-                "total": len(pending),
+                "index": completed_n + 1,
+                "total": total_slots,
             }
 
             if args.auto_wait_limit and not args.no_preflight:
@@ -2799,10 +3072,24 @@ def run_batch(args: argparse.Namespace) -> int:
                             )
                             + "\n"
                         )
+                        lf.flush()
+                        os.fsync(lf.fileno())
+                    write_live_progress(
+                        out_dir,
+                        all_rows,
+                        total_slots=total_slots,
+                        scenarios=args.scenario_list,
+                        current_slot=slot_meta,
+                        phase="waiting_rate_limit",
+                        rate_limit=asdict(pre),
+                    )
                     ok_wait = wait_for_limit_reset(
                         pre,
                         pending_slot=slot_meta,
                         out_dir=out_dir,
+                        completed_count=completed_n,
+                        total_count=total_slots,
+                        last_result=last_row,
                         buffer_sec=args.limit_buffer_sec,
                         poll_sec=args.limit_poll_sec,
                         max_wait_hours=args.max_wait_hours,
@@ -2812,16 +3099,56 @@ def run_batch(args: argparse.Namespace) -> int:
                         return LIMIT_EXIT_CODE
                     continue
 
+            def _on_phase(
+                phase: str,
+                msg: str,
+                extra: dict[str, Any] | None,
+                *,
+                _slot: dict[str, Any] = slot_meta,
+                _done: int = completed_n,
+                _last: dict[str, Any] | None = last_row,
+            ) -> None:
+                append_progress(out_dir, phase, msg, slot=_slot)
+                write_state(
+                    out_dir,
+                    {
+                        "status": "running",
+                        "phase": phase,
+                        "updated": datetime.now().isoformat(timespec="seconds"),
+                        "completed": _done,
+                        "total": total_slots,
+                        "current_slot": _slot,
+                        "last_result": _compact_result(_last),
+                        "rate_limit": None,
+                        "live_activity": extra,
+                    },
+                )
+
             write_state(
                 out_dir,
                 {
                     "status": "running",
+                    "phase": "setup",
                     "updated": datetime.now().isoformat(timespec="seconds"),
+                    "completed": completed_n,
+                    "total": total_slots,
                     "current_slot": slot_meta,
-                    "remaining": len(pending) - idx,
+                    "last_result": _compact_result(last_row),
+                    "rate_limit": None,
                 },
             )
-            print(f"\n=== [{idx + 1}/{len(pending)}] {scenario_id.upper()} | run {run_idx} | {harness} ===", flush=True)
+            write_live_progress(
+                out_dir,
+                all_rows,
+                total_slots=total_slots,
+                scenarios=args.scenario_list,
+                current_slot=slot_meta,
+                phase="running",
+            )
+            print(
+                f"\n=== [{completed_n + 1}/{total_slots}] {scenario_id.upper()} | run {run_idx} | {harness} ===",
+                flush=True,
+            )
             row, limit_info = run_one(
                 scenario_id,
                 harness,
@@ -2834,6 +3161,7 @@ def run_batch(args: argparse.Namespace) -> int:
                 codex_cu_runtime=codex_cu_runtime,
                 timeout_s=args.timeout,
                 overlay=args.overlay,
+                on_phase=_on_phase,
             )
 
             if limit_info.is_limit:
@@ -2852,7 +3180,19 @@ def run_batch(args: argparse.Namespace) -> int:
                         )
                         + "\n"
                     )
+                    lf.flush()
+                    os.fsync(lf.fileno())
+                write_live_progress(
+                    out_dir,
+                    all_rows,
+                    total_slots=total_slots,
+                    scenarios=args.scenario_list,
+                    current_slot=slot_meta,
+                    phase="waiting_rate_limit",
+                    rate_limit=asdict(limit_info),
+                )
                 if not args.auto_wait_limit:
+                    append_progress(out_dir, "waiting_rate_limit", "stopping (--no-auto-wait-limit)", slot=slot_meta)
                     print(
                         f"[LIMIT-STOP] Rate limit reached ({limit_info.reason}); --no-auto-wait-limit set.",
                         flush=True,
@@ -2862,6 +3202,9 @@ def run_batch(args: argparse.Namespace) -> int:
                     limit_info,
                     pending_slot=slot_meta,
                     out_dir=out_dir,
+                    completed_count=completed_n,
+                    total_count=total_slots,
+                    last_result=last_row,
                     buffer_sec=args.limit_buffer_sec,
                     poll_sec=args.limit_poll_sec,
                     max_wait_hours=args.max_wait_hours,
@@ -2871,20 +3214,66 @@ def run_batch(args: argparse.Namespace) -> int:
                     return LIMIT_EXIT_CODE
                 continue
 
-            with runs_log.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            print(
-                f"Done: {scenario_id.upper()} {harness} run={run_idx} | "
-                f"{'PASS' if row['ok'] else 'FAIL'} ({row['score']}/{row['max_score']}) | "
-                f"elapsed={row['elapsed_s']:.1f}s | turns={row['turns']} | tools={row['tool_calls']} | "
-                f"imgs={row['images']} | in_tok={row['input_tokens']:,} | cost=${row['cost_usd']:.4f} | "
-                f"valid={row['valid']} | err={row['error'] or '-'}",
-                flush=True,
+            append_run_record(runs_log, row)
+            last_row = row
+            updated_rows = load_runs(runs_log)
+            new_completed = len(completed_slots(updated_rows))
+            summary_line = (
+                f"{'PASS' if row['ok'] else 'FAIL'} ({row['score']}/{row['max_score']}) "
+                f"elapsed={row['elapsed_s']:.1f}s turns={row['turns']} tools={row['tool_calls']} "
+                f"imgs={row['images']} in_tok={row['input_tokens']:,} cost=${row['cost_usd']:.4f} "
+                f"valid={row['valid']} err={row['error'] or '-'}"
             )
+            append_progress(out_dir, "completed_run", summary_line, slot=slot_meta)
+            write_state(
+                out_dir,
+                {
+                    "status": "running",
+                    "phase": "completed_run",
+                    "updated": datetime.now().isoformat(timespec="seconds"),
+                    "completed": new_completed,
+                    "total": total_slots,
+                    "current_slot": slot_meta,
+                    "last_result": _compact_result(row),
+                    "rate_limit": None,
+                },
+            )
+            write_live_progress(
+                out_dir,
+                updated_rows,
+                total_slots=total_slots,
+                scenarios=args.scenario_list,
+                current_slot=slot_meta,
+                phase="running",
+            )
+            print(f"Done: {scenario_id.upper()} {harness} run={run_idx} | {summary_line}", flush=True)
             idx += 1
 
-        write_state(out_dir, {"status": "completed", "updated": datetime.now().isoformat(timespec="seconds")})
-        print("\n" + format_summary_table(load_runs(runs_log), args.scenario_list), flush=True)
+        final_rows = load_runs(runs_log)
+        final_completed = len(completed_slots(final_rows))
+        write_state(
+            out_dir,
+            {
+                "status": "completed",
+                "phase": "completed",
+                "updated": datetime.now().isoformat(timespec="seconds"),
+                "completed": final_completed,
+                "total": total_slots,
+                "current_slot": None,
+                "last_result": _compact_result(last_row),
+                "rate_limit": None,
+            },
+        )
+        write_live_progress(
+            out_dir,
+            final_rows,
+            total_slots=total_slots,
+            scenarios=args.scenario_list,
+            current_slot=None,
+            phase="completed",
+        )
+        append_progress(out_dir, "completed_batch", f"finished {final_completed}/{total_slots} valid runs")
+        print("\n" + format_summary_table(final_rows, args.scenario_list), flush=True)
         return 0
     finally:
         http_srv.stop()
