@@ -290,6 +290,14 @@ def test_find_codex_cu_binary_discovery(tmp_path: Path, monkeypatch: pytest.Monk
     }
     assert wsb.consent_for(s4, calc_params, "t1", "u1") == {"action": "accept", "content": {}}
     assert wsb.consent_for(wsb.SCENARIOS["s3"], calc_params, "t1", "u1") == {"action": "decline"}
+    # Windows 11 Notepad UWP AUMID consent is accepted for S4 only
+    notepad_params = {
+        **calc_params,
+        "message": "Allow Codex to use 메모장?",
+        "_meta": {"tool_params": {"app": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"}},
+    }
+    assert wsb.consent_for(s4, notepad_params, "t1", "u1") == {"action": "accept", "content": {}}
+    assert wsb.consent_for(wsb.SCENARIOS["s3"], notepad_params, "t1", "u1") == {"action": "decline"}
 
 
 def test_build_codex_app_server_commands_cuop_and_codex_cu(tmp_path: Path) -> None:

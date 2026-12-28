@@ -295,6 +295,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
             "excel.exe",
             "notepad",
             "메모장",
+            "microsoft.windowsnotepad",
             "notepad.exe",
         ),
     ),
